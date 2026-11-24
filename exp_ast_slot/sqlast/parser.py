@@ -1477,8 +1477,18 @@ class Parser:
         return ""
 
 
-def parse_sql(sql: str, dialect: str = "sqlite", spans: bool = False) -> tuple[dict, dict]:
-    """Parse one statement (or script) and return ``(ast, rule_hits)``."""
+def parse_sql(sql: str, dialect: str = "sqlite", spans: bool = False,
+              flatten: bool = True) -> tuple[dict, dict]:
+    """Parse one statement (or script) and return ``(ast, rule_hits)``.
+
+    ``flatten`` (default) rewrites every ``FROM`` clause into a relation list and
+    drops join predicates - see :mod:`sqlast.fromflat`.  Pass ``flatten=False`` to
+    keep the join tree, which the fidelity audit needs to account for the dropped
+    predicates.
+    """
     p = Parser(sql, dialect=dialect, spans=spans)
     ast = p.parse_script()
+    if flatten:
+        from .fromflat import flatten_from
+        flatten_from(ast)
     return ast, p.rules

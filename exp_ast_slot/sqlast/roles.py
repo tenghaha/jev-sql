@@ -15,9 +15,10 @@ Roles (assigned by clause, ``kind="table"`` for relations)
 ===========  ==========================================================
  role         where it comes from
 ===========  ==========================================================
- ``TABLE``    every table reference in ``FROM`` / ``JOIN``
- ``JOINKEY``  ``JOIN ... ON`` / ``USING``; also the key compared through
-              ``IN (SELECT ...)`` / ``= (SELECT ...)`` / ``EXISTS``
+ ``TABLE``    every relation in the ``FROM`` list
+ ``JOINKEY``  the key compared through ``IN (SELECT ...)`` /
+              ``= (SELECT ...)`` / ``EXISTS`` (FROM is a plain relation list,
+              so joins carry no keys in the AST)
  ``MEASURE``  every column of the ``SELECT`` list, aggregated or not, plus
               every column inside an aggregate anywhere
  ``DIMENSION````GROUP BY`` key (and ``PARTITION BY`` of a window)
@@ -68,11 +69,12 @@ KINDS = ("table", "column", "value", "field")
 
 ROLE_SPEC = [
     {"role": "TABLE", "kind": "table",
-     "clause": "every table reference in FROM / JOIN",
+     "clause": "every relation in the FROM list",
      "meaning": "which relation the branch reads from",
      "check": "the filled name exists in the target schema"},
     {"role": "JOINKEY", "kind": "column",
-     "clause": "JOIN ... ON / USING, or a key compared through IN/EXISTS",
+     "clause": "the key compared through IN / = (SELECT ...) / EXISTS "
+               "(joins are not in the AST: FROM is a relation list)",
      "meaning": "a column that connects two relations (FK/PK, or a key both sides compare on)",
      "check": "resolves to a PK/FK column in the schema; equality between two relations"},
     {"role": "MEASURE", "kind": "column|value",
@@ -95,7 +97,6 @@ ROLE_SPEC = [
 
 #: clause -> role.  ``MEASURE`` also wins inside aggregates (see ``_slot_column``).
 _CLAUSE_ROLE = {
-    "join": "JOINKEY",
     "where": "FILTER",
     "having": "FILTER",
     "qualify": "FILTER",
@@ -278,21 +279,10 @@ class _RoleAnnotator:
                           f"{path}.frame.{key}")
 
     def from_item(self, item: dict, ctx: _Ctx, path: str) -> None:
+        # FROM is a relation list: connections are not part of the AST (see
+        # sqlast.fromflat), so there is no Join branch any more.
         t = item.get("type")
-        if t == "Join":
-            self.from_item(item["left"], ctx, path + ".left")
-            self.from_item(item["right"], ctx, path + ".right")
-            if item.get("on"):
-                self.expr(item["on"], ctx.at("join"), path + ".on")
-            using = item.get("using")
-            if using:
-                for j, name in enumerate(using):
-                    binding = self._column_binding(name, None, ctx.at("join"),
-                                                   f"{path}.using[{j}]", "JOINKEY")
-                    if binding:
-                        binding["via"] = "USING"
-                        using[j] = self._emit(binding)
-        elif t == "Table":
+        if t == "Table":
             if self.slot_tables:
                 self._table_slot(item, path)
         elif t == "DerivedTable":
@@ -513,14 +503,10 @@ def _scope_of(sel: dict) -> tuple:
     out: dict[str, str] = {}
 
     def walk(item):
-        t = item.get("type")
-        if t == "Table":
+        if item.get("type") == "Table":
             parts = (item.get("name") or {}).get("parts") or []
             if parts:
                 out[(item.get("alias") or parts[-1]).lower()] = parts[-1]
-        elif t == "Join":
-            walk(item["left"])
-            walk(item["right"])
 
     for item in sel.get("from") or []:
         walk(item)

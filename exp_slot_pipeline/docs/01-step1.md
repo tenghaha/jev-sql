@@ -35,6 +35,19 @@ prompt 依次是：表卡片 → **evidence 块** → AST 节点清单 → 硬�
 > Do not replace a defined computation by some other single column, and do not invent a
 > computation the evidence does not support.
 
+第 7 条规则专讲 FROM（原文，2024-11 改写）：
+
+> FROM is a plain list of the relations the query needs - never a join tree and never
+> a join predicate: the connections are resolved later from the database itself, so
+> "which column joins which" is not your decision. Put every relation as one Table
+> item of "from", in the order they should be combined. Optionally set "join" on a
+> relation when the question needs an outer join (LEFT/RIGHT/FULL) or an explicit
+> CROSS; omit it for the usual inner join. Only list relations that the cards say
+> exist for this question.
+
+也就是说：**模板只回答"涉及哪些表、按什么顺序"**，`JOINKEY` 槽只保留给"子查询投影键"
+（`IN (...)` / `= (SELECT ...)` / `EXISTS`），连接键由 §3.8 用库里的外键事实确定性补齐。
+
 两个模板的约束（`_SIMPLE_RULES` / `_COMPLEX_RULES`）：
 
 | | 约束 |
@@ -45,6 +58,16 @@ prompt 依次是：表卡片 → **evidence 块** → AST 节点清单 → 硬�
 生成流程（`generate_templates`）：每类各发一次请求，返回 `{"template": {"type":"Script","stmts":[...]}}`；
 校验失败把错误带回重试（simple 默认 2 轮、complex 默认 3 轮）；某一类最终失败记为 `template_failed`，
 另一类照常使用。simple 的复杂度约束是**生成后校验**（§4），不满足就重试。
+
+**关掉推理模式**：写模板不是推理任务，请求体里带 `"thinking": {"type": "disabled"}`
+（配置项 `template_llm.thinking`）。同一 prompt、同一模型（`.env` 的 `deepseek-flash`）实测：
+
+| | 耗时 | completion tokens | content |
+|---|---:|---:|---|
+| `thinking: disabled` | **1.5 s** | 392 | 完整 JSON |
+| 不关（默认） | 7.1 s | 1200（全是 reasoning） | 空 |
+
+模型选择只由 `.env` 决定（`OPENAI_API_MODEL` / `OPENAI_API_BASE` / `OPENAI_API_KEY`），配置文件里不再写 `model`。
 
 ## 3. JEV 填槽：每个 slot 一组问题
 
@@ -73,11 +96,11 @@ prompt 依次是：表卡片 → **evidence 块** → AST 节点清单 → 硬�
       "database": "california_schools",
       "question": "What is the highest eligible free rate for K-12 students in the schools in Alameda County?",
       "evidence": "Eligible free rate for K-12 = `Free Meal Count (K-12)` / `Enrollment (K-12)`",
-      "template": "{\"type\":\"Script\",\"stmts\":[{\"type\":\"Query\",\"body\":{\"type\":\"Select\",\"items\":[{\"type\":\"SelectItem\",\"expr\":{\"type\":\"Func\",\"name\":\"MAX\",\"args\":[{\"type\":\"BinaryOp\",\"op\":\"/\",\"l\":{\"type\":\"Slot\",\"role\":\"MEASURE\",\"kind\":\"column\",\"sid\":1},\"r\":{\"type\":\"Slot\",\"role\":\"MEASURE\",\"kind\":\"column\",\"sid\":2}}]}}],\"from\":[{\"type\":\"Join\",\"kind\":\"INNER\",\"left\":{\"type\":\"Table\",\"name\":{\"type\":\"Slot\",\"role\":\"TABLE\",\"kind\":\"table\",\"sid\":3}},\"right\":{\"type\":\"Table\",\"name\":{\"type\":\"Slot\",\"role\":\"TABLE\",\"kind\":\"table\",\"sid\":4}},\"on\":{\"type\":\"BinaryOp\",\"op\":\"=\",\"l\":{\"type\":\"Slot\",\"role\":\"JOINKEY\",\"kind\":\"column\",\"sid\":5},\"r\":{\"type\":\"Slot\",\"role\":\"JOINKEY\",\"kind\":\"column\",\"sid\":6}}}],\"where\":{\"type\":\"BinaryOp\",\"op\":\"=\",\"l\":{\"type\":\"Slot\",\"role\":\"FILTER\",\"kind\":\"column\",\"sid\":7},\"r\":{\"type\":\"Slot\",\"role\":\"FILTER\",\"kind\":\"value\",\"sid\":8}}}}]}"
+      "template": "{\"type\":\"Script\",\"stmts\":[{\"type\":\"Query\",\"body\":{\"type\":\"Select\",\"items\":[{\"type\":\"SelectItem\",\"expr\":{\"type\":\"Func\",\"name\":\"MAX\",\"args\":[{\"type\":\"BinaryOp\",\"op\":\"/\",\"l\":{\"type\":\"Slot\",\"role\":\"MEASURE\",\"kind\":\"column\",\"sid\":1},\"r\":{\"type\":\"Slot\",\"role\":\"MEASURE\",\"kind\":\"column\",\"sid\":2}}]}}],\"from\":[{\"type\":\"Table\",\"name\":{\"type\":\"Slot\",\"role\":\"TABLE\",\"kind\":\"table\",\"sid\":3},\"alias\":\"t1\"},{\"type\":\"Table\",\"name\":{\"type\":\"Slot\",\"role\":\"TABLE\",\"kind\":\"table\",\"sid\":4},\"alias\":\"t2\",\"join\":\"INNER\"}],\"where\":{\"type\":\"BinaryOp\",\"op\":\"=\",\"l\":{\"type\":\"Slot\",\"role\":\"FILTER\",\"kind\":\"column\",\"sid\":5},\"r\":{\"type\":\"Slot\",\"role\":\"FILTER\",\"kind\":\"value\",\"sid\":6}}}}]}"
     },
     "slots": [
-      {"slot_id": "s3", "role": "TABLE", "usage": "one side of a join; the query compares a key across two relations"},
-      {"slot_id": "s4", "role": "TABLE", "usage": "one side of a join; the query compares a key across two relations"}
+      {"slot_id": "s3", "role": "TABLE", "usage": "relation 1 of 2 listed in FROM"},
+      {"slot_id": "s4", "role": "TABLE", "usage": "relation 2 of 2 listed in FROM"}
     ],
     "candidates": {
       "t1": {"table_name": "frpm", "rows": 9986, "n_columns": 29, "links_to": ["schools"],
@@ -89,9 +112,9 @@ prompt 依次是：表卡片 → **evidence 块** → AST 节点清单 → 硬�
   },
   "questions": {
     "s1_3_t1": {"type": "noul",
-                "instructions": "Can table frpm fill slot #3, which is one side of a join; the query compares a key across two relations?"},
+                "instructions": "Can table frpm fill slot #3, which is relation 1 of 2 listed in FROM?"},
     "s1_4_t1": {"type": "noul",
-                "instructions": "Can table frpm fill slot #4, which is one side of a join; the query compares a key across two relations?"}
+                "instructions": "Can table frpm fill slot #4, which is relation 2 of 2 listed in FROM?"}
   }
 }
 ```
@@ -179,6 +202,59 @@ JEV 每条问题回一个 `noul` 概率：
 列槽数 × 各表列数。`qid 0` 的 simple 候选是 3 次请求（6 + 145 + 245 = 396 条问题）；
 24 题实测每候选中位 **306** 条问题。
 
+### 3.8 编译前的连接规划：schema 图上的连通性搜索
+
+模板只列出关系（§2 规则 7），连接由 `exp_db_summary` 的声明外键**确定性推导**，不经过任何模型。
+库里的外键被当成**无向图**：节点 = 表，边 = 外键列对（`{"from":"satscores","to":"schools",
+"pairs":[["cds","CDSCode"]]}`）。
+
+**① `resolve_joins(tables, kinds, db, default_kind)` → 计划**（[`slotpipe/joincheck.py`](exp_slot_pipeline/slotpipe/joincheck.py)）
+
+| 步骤 | 规则 |
+|---|---|
+| 连通分量 | 在**全图**上做 BFS；第一个关系的分量为主分量 |
+| 丢弃 | 落在其它分量的关系**从 FROM 里删掉**（记 `dropped`），不再判整条候选失败 |
+| 桥接 | 允许路径经过模板没列出的表：它们成为 `bridges`，被加入 FROM；最短路径优先，`max_bridges` 上限 |
+| 顺序 | 以第一个关系为 base，按模板顺序逐个"接入"，每个关系沿最短路径接到已放置集合 |
+| 连接种类 | 模板给了 `join` 就用它；**模板没给（含桥接表）用 `default_kind`，默认 `FULL`**（"全外连接"是最不丢行的选择） |
+| 键 | 每条树边用对应外键的列对（复合键 AND） |
+
+```json
+{"ok": true, "base": "frpm", "bridges": ["schools"], "dropped": [],
+ "plan": [{"left_table": "frpm",  "right_table": "schools",  "kind": "FULL",
+           "pairs": [["CDSCode", "CDSCode"]]},
+          {"left_table": "schools","right_table": "satscores","kind": "INNER",
+           "pairs": [["cds", "CDSCode"]]}]}
+```
+
+**② `attach_joins` → FROM 子树**（[`slotpipe/joinsynth.py`](exp_slot_pipeline/slotpipe/joinsynth.py)）：把每个
+`Select`（含子查询 / CTE）的清单改写成左深 `Join` 链，桥接表作为普通 `Table` 节点加入，别名统一分配
+（`t1..tn`）。最终 FROM 一定是一棵连通树：
+
+```sql
+FROM ("frpm" AS "t1" FULL JOIN "schools" AS "t3" ON ("t1"."CDSCode" = "t3"."CDSCode"))
+     INNER JOIN "satscores" AS "t2" ON ("t3"."CDSCode" = "t2"."cds")
+```
+
+**③ 表被丢弃之后**：绑定到该表的列槽用 `rebind_columns()` 从同槽的其它阳性候选里重选（记 `rebound`）；
+一个都没有就删掉该槽、候选判 `unresolved_slots`——不会引用一个不存在的表。
+
+**④ 策略开关**
+
+| 配置 | 行为 |
+|---|---|
+| `join_strategy: synth`（默认） | 按上面的图算法合成 FROM 子树；`join_check: strict` 只在"桥接数超限"等真问题上判 `join_invalid` |
+| `join_strategy: cross` | 不合成，直接渲染逗号 FROM（笛卡尔积），仅供对照；仍有 `exec_seconds` 预算兜底 |
+| `default_join` | 模板未描述的关系（含桥接表）使用的连接种类，默认 `FULL` |
+
+**实测**（SQLite 3.41 支持 `FULL JOIN`）：
+
+| 场景 | 结果 |
+|---|---|
+| `frpm` + `satscores`（二者相隔一跳） | 桥接 `schools`；`frpm FULL JOIN schools INNER JOIN satscores` 可执行（0.14 s） |
+| MINIDEV `qid 1476`（`transactions_1k` + `yearmonth`） | `transactions_1k` 无任何声明外键 → **被丢弃**，列槽 `transactions_1k.Amount` 重选为 `yearmonth.Consumption`，SQL 可执行（0.14 s） |
+| MINIDEV `qid 1472` | 模板未给种类 → `yearmonth FULL JOIN customers ON CustomerID`，0.37 s（改造前同一题 708 s） |
+
 ## 4. 校验（模板必须与 schema 无关）
 
 `slotpipe/template.py` 在绑定之前逐项拒绝：
@@ -193,6 +269,8 @@ JEV 每条问题回一个 `noul` 概率：
 | 内联数据 | `Literal` 的 kind 是 `string`/`number` → 没把值放进值槽 |
 | 值完整性 | 值槽没有 `value` 字段 |
 | 复杂度（simple） | 语句数 ≠ 1、有集合运算、有 CTE、有 `CASE`、函数不在白名单、有 `OVER`、子查询嵌套 > 1 |
+| FROM 形状 | 出现 `Join` 节点、FROM 项带 `on`/`using`/`natural`、`join` 不在 `INNER/LEFT/RIGHT/FULL/CROSS` 内、首项带 join 种类、关系数 > `fill.max_relations` |
+| 连接（编译前，§3.8） | 桥接表数超过 `max_bridges`；非连通的关系会被**丢弃**而不是判失败（记 `dropped`） |
 
 `pipeline.py` 在渲染前还要求所有槽都已解析，否则该候选判 `unresolved_slots`。
 
@@ -209,36 +287,56 @@ python scripts\run_step1.py --config configs\step1_bird_dev.yaml --limit 24 --of
 | `db_summary_path` / `schema_path` | 上一阶段两份产物（表卡片 / 列级 schema） |
 | `questions_path` / `databases_dir` | BIRD 问题与库文件（`<db>/<db>.sqlite`） |
 | `templates.simple_rounds` / `complex_rounds` | 2 / 3，两类模板各自允许的生成轮数 |
-| `template_llm.model` | `deepseek-chat`（**必须非推理模型**：`.env` 的 `deepseek-flash` 会把预算全花在 reasoning 上、返回空内容） |
-| `template_llm.max_tokens` / `timeout` | 2000 / 180 s |
+| `template_llm.thinking` | `disabled`：模型仍由 `.env` 的 `OPENAI_API_MODEL` 决定，但请求体里发 `"thinking": {"type": "disabled"}` 关掉推理模式 |
+| `template_llm.max_tokens` / `timeout` | 1200 / 180 s |
 | `jev.model` / `timeout` / `retries` | `typesafe-ai/jev`；45 s；2 次（端点 `JEV_API_BASE`、密钥 `AI_GATEWAY_API_KEY`） |
 | `fill.noul_threshold` / `max_rows` | 0.5（阳性阈值）/ 1000（执行校验最多读 1000 行） |
+| `fill.join_strategy` / `join_check` | `synth`（图算法合成 FROM 子树）/ `strict`（真连不上才判 `join_invalid`） |
+| `fill.default_join` / `max_bridges` | 模板未描述的关系用 `FULL`；路径最多引入 4 张桥接表 |
+| `fill.max_relations` / `exec_seconds` | 单个 FROM 最多 4 个关系 / 执行校验 20 s 墙钟预算 |
 
-## 6. 实跑（BIRD dev 前 24 题，全部在 `california_schools`）
+## 6. 实跑（图算法合成 FROM 之后）
+
+### 6.1 BIRD dev 前 10 题（`california_schools`，全部需要 join）
 
 | 指标 | 值 |
 |---|---|
-| 模板生成 | **47 / 48**（`qid 18` 的 simple 两次都返回非 `{"template": ...}` 结构，记 `template_failed`） |
-| 填满并渲染出 SQL | **47 / 47**（无 `unresolved_slots`） |
-| 能执行 | **47 / 47（100%）** |
-| 返回 ≥ 1 行 | 38 / 47；按 best 候选计 **19 / 24** |
-| simple / complex 生成成功 | 23 / 24、24 / 24 |
-| complex 真的用上高级构造 | **0 / 24**（没有 CTE、没有窗口函数） |
-| 每槽阳性候选 | 列槽均值 **4.2**（245 个槽里 24 个无阳性 → 走兜底）；表槽均值 2.3 |
-| 每模板列槽数 | 均值 5.2，最多 8 |
-| JEV 问题数 | 每候选**中位 306**、均值 320、最多 552 |
-| 单题耗时 | 中位 **10.7 s**，均值 14.7 s，最慢 56 s |
+| 候选模板 | 20（10 题 × simple/complex） |
+| 编译成功 | **20 / 20**（`join_invalid` 为 0） |
+| 能执行 | **16 / 20** |
+| 返回 ≥ 1 行 | 14 / 20；按 best 计 **8 / 10** |
+| 连接种类分布 | `FULL` 21 条边（模板几乎不给 `join`，按规则落到 `default_join`） |
+| 桥接 | 2 次（都引入 `schools`） |
+| 丢弃 | 0 |
+| 执行耗时 | 中位 **0.02 s** |
+| 单题墙钟 | 中位 11.1 s（JEV 调用主导） |
+
+4 个执行失败全部与连接无关，是**模板/绑定**的问题：`qid 7` 的 complex 把 `COUNT()` 放进 WHERE
+（`misuse of aggregate`）、`qid 8` 的两个候选把外层列写进子查询的 `ORDER BY`（`no such column`，
+已知限制）、`qid 3` 的 complex 深嵌套子查询被执行预算在 20 s 处中断（`exec.aborted`，符合预期）。
+
+### 6.2 MINIDEV 定点验证（`debit_card_specializing`，38 万行级大表）
+
+| 场景 | 结果 |
+|---|---|
+| `qid 1472`（`yearmonth` + `customers`，模板未给种类） | `yearmonth FULL JOIN customers ON CustomerID`，0.37 s（改造前同一题 **708 s**） |
+| `qid 1476`（`transactions_1k` + `yearmonth`） | `transactions_1k` 无任何声明外键 → **丢弃**，列槽 `transactions_1k.Amount` 重选为 `yearmonth.Consumption`，0.14 s |
+| `frpm` + `satscores`（相隔一跳，人工构造） | 桥接 `schools`：`(frpm FULL JOIN schools) INNER JOIN satscores`，0.14 s |
+
+### 6.3 两种算法的对比（dev 前 10 题）
+
+| | 两两连接（旧） | 图算法（新） |
+|---|---|---|
+| 编译成功 | 19 / 20 | **20 / 20** |
+| 能执行 | 18 / 19 | 16 / 20 |
+| 返回 ≥1 行 | 17 / 19 | 14 / 20 |
+| 连接种类 | 模板给什么就是什么，缺省 `INNER` | 缺省 `FULL`（**行数变多**，BIRD gold 基本都是 INNER） |
+
+> `default_join` 改成 `INNER` 就回到旧的行数语义，其余图算法行为不变。
 
 加 evidence 后 measure 的绑定直接对上定义式：`qid 0` 的两个候选都产出
-`MAX("Free Meal Count (K-12)" / "Enrollment (K-12)")`，join 键为 `frpm.CDSCode = schools.CDSCode`：
-
-```sql
-SELECT MAX(("t1"."Free Meal Count (K-12)" / "t1"."Enrollment (K-12)")) AS "max_eligible_free_rate"
-FROM "frpm" AS "t1" INNER JOIN "schools" AS "t2" ON ("t1"."CDSCode" = "t2"."CDSCode")
-WHERE ("t2"."County" = 'Alameda County');
-```
-
-（改写前的同一题是 `MAX("County Name" / "Free Meal Count")`——文本列当分子。）
+`MAX("Free Meal Count (K-12)" / "Enrollment (K-12)")`，join 键由 §3.8 的图算法取
+`frpm.CDSCode = schools.CDSCode`。
 
 记录格式（`step1_records.jsonl`，每题一条，节选）：
 
@@ -247,37 +345,40 @@ WHERE ("t2"."County" = 'Alameda County');
  "candidates": [
    {"index": 1, "kind": "simple", "status": "ok", "rounds": 1,
     "template": {"type": "Script", "stmts": ["..."]},
-    "values": {"8": "Alameda County"},
-    "tables": {"selected": {"3": "frpm", "4": "schools"}, "num_questions": 6,
-               "slots": {"3": {"positives": [{"table": "frpm", "noul": 0.94},
-                                             {"table": "schools", "noul": 0.82}]}}},
+    "values": {"6": "Alameda County"},
+    "tables": {"selected": {"3": "frpm", "4": "schools"}, "num_questions": 6},
     "columns": {"selected": {"1": {"table": "frpm", "column": "Free Meal Count (K-12)", "noul": 0.94},
-                             "7": {"table": "schools", "column": "County", "noul": 0.32, "fallback": true}},
-                "slots": {"1": {"positives": ["..."]}}},
+                             "5": {"table": "schools", "column": "County", "noul": 0.32, "fallback": true}},
+                "rebound": []},
+    "join_plan": {"strategy": "synth", "default_kind": "FULL", "ok": true,
+                  "dropped_tables": [], "bridges": [],
+                  "plans": [{"path": "stmts[0].body", "base": "frpm",
+                             "tables": ["frpm", "schools"],
+                             "edges": [{"left_table": "frpm", "right_table": "schools",
+                                        "kind": "FULL", "pairs": [["CDSCode", "CDSCode"]]}],
+                             "dropped_duplicates": []}]},
     "sql": "SELECT MAX(...) ...;",
-    "exec": {"ok": true, "rows": 1, "truncated": false}}]}
+    "exec": {"ok": true, "rows": 1, "truncated": false, "seconds": 0.02}}]}
 ```
 
 ## 7. 已知问题
 
-1. **列绑定仍有系统性错误**：`qid 11`（"total enrollment over 500"）的两个候选分别填成
-   `Charter + Magnet > 500`（simple）与 `Magnet + Magnet > 500`（complex）——两个 MEASURE 槽都在算术
-   表达式里，阳性候选里 `Magnet` 分数更高就被选中。说明"这列是否适用于该槽"这种单槽判定缺少
-   "与问题里那个数字/名词对齐"的信号。
-2. **FROM 里逗号与 JOIN 混用 / 笛卡尔积**：24 题里 3 个候选出现隐式连接——`qid 2` 的 complex 是
-   `FROM "schools" AS "t1", "frpm" AS "t2" WHERE ...`（无 join 条件）；`qid 21` 的两个候选是
-   `FROM a, b INNER JOIN c ON ...`。语法合法、能执行，但语义上会漏过滤或放大结果集。
-3. **complex 没有真的变复杂**：`complex_rounds=3` 只在校验失败时重试，没有"加深"指令，24 个 complex
-   模板里 0 个用了 CTE / 窗口函数。要让两类拉开差距，得在 complex 的 prompt 里要求"存在多种写法时
-   必须使用至少一个高级构造"，或加复杂度下限校验。
-4. **单槽判定的上限**：245 个列槽里 24 个没有阳性候选（阈值 0.5），只能靠 `best` 兜底，说明
-   "这列是否适用于该槽"在信息不足时会整体偏低；第 3 步的"候选间对比"应能缓解。
-5. **相关子查询的 `ORDER BY` 是潜在失败点**：把外层表列写进子查询的 `ORDER BY` 会被 SQLite 拒绝
-   （`no such column`）。本轮 24 题没触发，但它取决于模板形状，不是反解析的问题。
-6. **两个已修的反解析 bug**（早期轮次出现、本轮不再出现）：① 同一 FROM 内重复别名
-   （`FROM frpm AS t1, schools AS t1` → `ambiguous column name`）；② 链式 join 缺括号
-   （`a JOIN b JOIN c ON x ON y` → 语法错误）。现在分别做别名去重与两侧加括号。
-7. 未做：结果集正确率（EX）、多候选投票、按意图检索示例（第 2 步）。
+1. **列绑定仍是主要错误源**：`qid 11`（"total enrollment over 500"）被填成
+   `Charter + Magnet > 500`——两个 MEASURE 槽都在算术表达式里，阳性候选里 `Magnet` 分数更高就被选中。
+2. **`default_join: FULL` 会改变行集**：模板几乎不给 `join`，于是 dev 抽样的 21 条边全是 `FULL`；
+   返回行数从旧算法的 17/19 掉到 14/20（`FULL` 保留两侧不匹配行）。要恢复 BIRD 常见的 INNER 语义，
+   把 `fill.default_join` 设成 `INNER`（一行配置，图算法不变）。
+3. **桥接表按"模板未描述"处理**，因此也用 `default_join`（默认 FULL）；如果希望桥接只做纯等值连接，
+   同样用 `default_join: INNER`。
+4. **被丢弃的表会削弱语义**：无声明外键的表（Spider2 本地 20/30 个库、`transactions_1k` 这类）
+   会被移出 FROM，绑定到它的列槽改从其它阳性候选重选（`rebound`）；重选不到则该候选
+   `unresolved_slots`。
+5. **complex 没有真的变复杂**：`complex_rounds` 只在校验失败时重试，抽样的 complex 模板里几乎没有
+   CTE / 窗口函数。
+6. **相关子查询的 `ORDER BY`**：把外层列写进子查询的 `ORDER BY` 会被 SQLite 拒绝（`no such column`），
+   dev 抽样里 2 个候选因此执行失败；这是模板形状问题，不是连接或反解析的问题。
+7. **执行预算会中断病态语句**：`exec_seconds`（默认 20 s）触发时记 `exec.aborted`，dev 抽样 1 例。
+8. **已修的两个反解析 bug**：① 同一 FROM 内重复别名；② 链式 join 缺括号。
 
 ## 8. 与下一步的关系
 

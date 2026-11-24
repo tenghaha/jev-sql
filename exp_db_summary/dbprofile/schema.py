@@ -1,7 +1,8 @@
-"""Full column-level schema, in the JSON shape used by ``scripts/build_schema.py``.
+"""Full column-level schema, in the JSON shape of the earlier ``build_schema``
+artifact (that script was removed together with the JEV experiment).
 
-The reference builder reads BIRD's ``tables.json`` for column names/types and the
-SQLite file for one sample per column, then emits::
+The earlier builder read BIRD's ``tables.json`` for column names/types and the
+SQLite file for one sample per column, then emitted::
 
     {"dataset", "split", "include_adjacent_tables",
      "databases": [{"db_id", "tables": [{"name", "columns": [...],

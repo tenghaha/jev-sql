@@ -22,4 +22,6 @@ sample_values: 3
 # Full run is allowed for this stage; 0 = no cap on uncached calls
 llm_max_tables: 0
 llm_max_tokens: 600
+# table summaries are not a reasoning task: plain mode, model from .env
+llm_thinking: disabled
 llm_concurrency: 12

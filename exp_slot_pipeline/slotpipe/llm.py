@@ -22,9 +22,7 @@ def chat(prompt: str, cfg: dict, system: str | None = None,
     llm_cfg = cfg.get("template_llm") or {}
     api_key = os.environ.get(llm_cfg.get("api_key_env", "OPENAI_API_KEY"))
     base = (os.environ.get(llm_cfg.get("base_url_env", "OPENAI_API_BASE")) or "").rstrip("/")
-    # an explicit `model:` in the config overrides the .env default
-    model = llm_cfg.get("model") or os.environ.get(
-        llm_cfg.get("model_env", "OPENAI_API_MODEL"))
+    model = os.environ.get(llm_cfg.get("model_env", "OPENAI_API_MODEL"))
     if not (api_key and base and model):
         raise RuntimeError("missing OPENAI_API_KEY / OPENAI_API_BASE / OPENAI_API_MODEL")
     messages = []
@@ -37,6 +35,11 @@ def chat(prompt: str, cfg: dict, system: str | None = None,
         "temperature": float(llm_cfg.get("temperature", 0.0)),
         "max_tokens": int(max_tokens or llm_cfg.get("max_tokens", 4000)),
     }
+    thinking = llm_cfg.get("thinking")
+    if thinking:
+        # template generation is not a reasoning task: switch the reasoning model
+        # into plain mode so the whole completion budget goes to the answer
+        body["thinking"] = {"type": str(thinking)}
     req = urllib.request.Request(
         f"{base}/chat/completions", data=json.dumps(body).encode("utf-8"),
         headers={"Content-Type": "application/json",

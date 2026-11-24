@@ -27,8 +27,8 @@
 | 查询 | `WITH [RECURSIVE]`、`UNION/INTERSECT/EXCEPT [ALL]`、`VALUES`、括号化查询 |
 | SELECT | `DISTINCT`/`DISTINCT ON`、`AS STRUCT/VALUE`、`QUALIFY`、`WINDOW` 子句、`HAVING` |
 | 投影 | 通配符、`t.*`、`* EXCEPT(...)`、`* EXCLUDE(...)`、`* REPLACE(...)`、别名（含引号别名） |
-| FROM | 基本表、派生表（带列别名表）、括号化 join、`UNNEST ... WITH OFFSET`、表函数、`LATERAL` |
-| JOIN | `INNER/LEFT/RIGHT/FULL/CROSS/NATURAL/STRAIGHT_JOIN`、`ON`、`USING`、无条件 join |
+| FROM | 基本表、派生表（带列别名表）、括号化 join、`UNNEST ... WITH OFFSET`、表函数、`LATERAL`；**存储时统一压平为关系清单**（见 §3.1） |
+| JOIN | `INNER/LEFT/RIGHT/FULL/CROSS/NATURAL/STRAIGHT_JOIN`、`ON`、`USING`、无条件 join；只保留"种类"，连接谓词不进 AST |
 | 表达式 | Pratt 优先级、算术、字符串拼接、比较、`IS [NOT] NULL/TRUE/FALSE/DISTINCT FROM`、`IN`（列表/子查询/`UNNEST`）、`BETWEEN`、`LIKE/ILIKE/RLIKE/GLOB/REGEXP`、`NOT`、`EXISTS`、`CASE`、`CAST/TRY_CAST/SAFE_CAST`、`::`、`EXTRACT`、`INTERVAL`、数组/结构体、`[...]` 下标、半结构化路径 `col:field`、窗口函数 `OVER(...)` + frame、`FILTER (WHERE ...)`、`WITHIN GROUP`、`IGNORE/RESPECT NULLS`、`SUBSTRING(x FROM a FOR b)`、聚合内 `ORDER BY`、命名实参 `k => v` |
 | 方言 | 反引号/双引号标识符、`"` 作字符串（mysql/bq）、反斜杠转义、`LIMIT a,b`（sqlite/mysql）、`x NOTNULL`/`ISNULL`（sqlite/mysql）、`#` 注释、BigQuery 未加引号的 `project-name.dataset.table`、`SAFE_OFFSET` 之类函数式下标 |
 
@@ -53,6 +53,7 @@ select       ::= "SELECT" ["DISTINCT" ["ON" "(" expr ("," expr)* ")"] | "ALL"]
                  ["HAVING" expr] ["QUALIFY" expr]
                  ["WINDOW" name "AS" "(" window_spec ")" ("," name "AS" "(" window_spec ")")*]
 
+(* 输入语法：解析器完整支持 JOIN *)
 from_item    ::= table_factor join_clause*
 join_clause  ::= join_words "JOIN" table_factor ["ON" expr | "USING" "(" name ("," name)* ")"]
 
@@ -62,6 +63,30 @@ prefix       ::= literal | name_chain | "(" query_expr ")" | "(" expr ("," expr)
                | case_expr | cast | extract | interval | exists
                | array_lit | struct_lit | typed_literal | parameter
 ```
+
+### 3.1 FROM 的存储形态：关系清单
+
+解析器照旧按 `join_clause` 解析（`ON`/`USING`/`NATURAL` 都吃下来），但**落盘的 AST 里没有
+`Join` 节点**：`sqlast/fromflat.py` 的 `flatten_from()` 在解析之后把每个 `Select.from` 重写成
+**关系清单**，只保留"这一项怎么接到左边已累计的关系上"的种类：
+
+```json
+"from": [
+  {"type":"Table","name":{"parts":["students"],"raw":"students"},"alias":"s"},
+  {"type":"Table","name":{"parts":["enrollments"],"alias":"e"},"join":"INNER"},
+  {"type":"Table","name":{"parts":["courses"],"alias":"c"},"join":"LEFT"}
+]
+```
+
+- 列表顺序 = 左深计划的累积顺序；首项没有 `join` 字段（BASE），其余项缺省 `INNER`。
+- `INNER / LEFT / RIGHT / FULL / CROSS` 之外的连接细节（哪个键连哪个键）**不入 AST**——那是目标
+  数据库的属性，不是问题的属性；slot-AST 因此也不需要 JOINKEY 槽来承载它们。
+- 被丢弃的谓词与其中的字面量会**计数并上报**：`ast_<split>.jsonl` 的每条记录带
+  `dropped_join_predicates`、`dropped_join_literals`、`join_kinds`，`tools/verify_ast.py` 用
+  `flatten=False` 的原始解析把它们作为"已解释损失"扣除，而不再算作保真度失败（dev：1,428 个谓词、
+  36 个字面量；train：9,581 / 37；spider2_lite：455 / 32）。
+- 逗号 FROM（`a, b JOIN c`）被压进同一序列：逗号记为 `INNER`，对 inner join 等价，对 outer join
+  也不损失（外连接的 `ON` 本来就不能引用组外关系）。
 
 ## 4. 产生式 → 函数 → 规则 id
 

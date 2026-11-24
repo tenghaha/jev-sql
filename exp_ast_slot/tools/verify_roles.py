@@ -68,12 +68,6 @@ def _restore(node, by_sid: dict[int, dict]):
         return
 
     # these parents held plain strings (column names), not Column nodes
-    if t == "Join" and node.get("using"):
-        node["using"] = [by_sid[v["sid"]]["column"] if isinstance(v, dict)
-                         and v.get("type") == "Slot" else v for v in node["using"]]
-        for v in (node.get("left"), node.get("right"), node.get("on")):
-            _restore(v, by_sid)
-        return
     if t == "SelectItem" and isinstance(node.get("star"), dict):
         star = node["star"]
         for key in ("except", "exclude"):

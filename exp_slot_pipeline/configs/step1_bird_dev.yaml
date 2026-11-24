@@ -4,12 +4,12 @@
 # gets the table cards for table slots and the column-level schema for column
 # slots. Paths are relative to the repo root; output_dir to this experiment.
 dataset: BIRD
-split: dev
-db_summary_path: exp_db_summary/outputs/db_summary/bird_dev.json
-schema_path: exp_db_summary/outputs/schema/bird_dev.json
-questions_path: BIRD/dev_20240627/dev.json
-databases_dir: BIRD/dev_20240627/dev_databases
-output_dir: outputs/runs/step1_bird_dev
+split: minidev
+db_summary_path: exp_db_summary/outputs/db_summary/bird_minidev.json
+schema_path: exp_db_summary/outputs/schema/bird_minidev.json
+questions_path: BIRD/MINIDEV/mini_dev_sqlite.json
+databases_dir: BIRD/MINIDEV/dev_databases
+output_dir: outputs/runs/step1_bird_minidev
 
 # Two candidate templates per question, zero-shot: one simple, one complex.
 templates:
@@ -17,15 +17,15 @@ templates:
   complex_rounds: 3    # the complex template may be built over several rounds
 
 template_llm:
-  # .env points at deepseek-flash, a reasoning model: on this prompt it spends
-  # the whole completion budget on reasoning tokens and returns empty content.
-  # deepseek-chat answers the same prompt with plain JSON in ~3 s.
-  model: deepseek-chat
+  # model / base url / key come from .env; template writing is not a reasoning
+  # task, so the reasoning model is switched to plain mode (otherwise it spends
+  # the whole completion budget on reasoning tokens and returns empty content).
   model_env: OPENAI_API_MODEL
   base_url_env: OPENAI_API_BASE
   api_key_env: OPENAI_API_KEY
   temperature: 0.0
-  max_tokens: 2000
+  max_tokens: 1200
+  thinking: disabled
   timeout: 180
 
 jev:
@@ -37,4 +37,20 @@ jev:
 
 fill:
   noul_threshold: 0.5   # JEV noul >= this keeps the candidate for that slot
+  # FROM lists relations only; connections are derived from the db summary
+  # (declared foreign keys, pairwise, no bridging).
+  join_strategy: synth  # synth = build the join chain | cross = leave a comma FROM
+  default_join: FULL    # kind for a relation the template did not describe (incl. bridges)
+  max_bridges: 4        # a path may add at most this many unlisted tables
+  join_check: strict    # strict | warn | off - what to do when it cannot connect
+  max_relations: 4      # reject templates that list more relations than this
+  exec_seconds: 20      # wall-clock budget of the read-only execution check
   max_rows: 1000        # execution check only reads this many rows
+
+# Offline evaluation (scripts/evaluate.py): schema linking + EX + error analysis.
+eval:
+  sqlite_dir: BIRD/MINIDEV/dev_databases   # BIRD databases used for execution
+  exec_seconds: 20
+  max_rows: 10000
+  report_file: outputs/reports/eval_report.md
+  details_file: outputs/reports/eval_details.json

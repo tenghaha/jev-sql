@@ -43,30 +43,73 @@ slotpipe/config.py            配置与 .env 加载
 slotpipe/llm.py               OpenAI 兼容 chat + JEV 客户端（都带重试）
 slotpipe/template.py          prompt、输出契约、结构校验（拒绝任何真实表名/列名/内联数据）
 slotpipe/fill.py              表槽/列槽的 noul 请求、角色过滤、作用域感知的别名绑定
+slotpipe/joincheck.py         连接解析（db_summary 的 graph.edges：按清单顺序找已声明外键）
+slotpipe/joinsynth.py         连接合成（把关系清单改写成左深 Join 链，ON 用真实外键列对）
+slotpipe/evaluate.py          评测：schema linking（SRR/P/R/F1）、EX、错例归因
 slotpipe/render.py            AST → SQLite（保守加括号，标识符一律加引号）
 slotpipe/pipeline.py          单题编排 + 只读执行校验 + 候选选择
 scripts/run_step1.py          批量运行（--limit / --offset / --resume）
+scripts/evaluate.py           评测入口（--records / --limit / 报告路径）
 docs/01-step1.md              设计、契约、校验、复现、已知问题
+docs/02-eval.md               评测口径：linking 抽取规则、EX 语义、错因分类、限制
 ```
 
 ## 本次实跑（BIRD dev 前 24 题）
 
 | 指标 | 值 |
 |---|---|
-| 模板生成 | 47 / 48（simple 1 次失败） |
-| 填满并渲染 | 47 / 47（无 unresolved） |
-| 能执行 | **47 / 47** |
-| 返回 ≥1 行 | 38 / 47 |
-| 每槽阳性候选 | 列槽均值 4.2；表槽均值 2.3 |
-| 单题耗时 | 中位 10.7 s |
+| 指标 | dev 前 10 题 | MINIDEV 前 6 题 |
+|---|---|---|
+| 候选模板 | 20 | 12 |
+| 填满并合成连接 | 19（1 判 `join_invalid`） | 10（2 判 `join_invalid`） |
+| 能执行 | 18 / 19 | 10 / 10 |
+| 返回 ≥1 行 | 17 / 19 | 6 / 10 |
+| 带合成 join 的 SQL | 15 / 19 | 2（其余单表） |
+| 执行耗时 | 中位 0.01 s | 0.02–0.54 s |
+| 单题墙钟 | 中位 11.1 s | 8–137 s（JEV 延迟主导） |
 
 加 evidence 后 measure 绑定直接对上定义式（`qid 0` 产出 `MAX(Free Meal Count (K-12) / Enrollment (K-12))`）。
-complex 模板 0/24 用上 CTE 或窗口函数——`complex_rounds` 只在失败时重试，没有"加深"指令。
+complex 模板仍几乎不用 CTE/窗口函数——`complex_rounds` 只在失败时重试，没有"加深"指令。
+
+## FROM 只有关系清单，连接在编译前合成
+
+模板的 FROM 是一张**关系清单**（`[Table, Table, ...]`，每项可选 `"join": "LEFT"` 等），不写连接谓词。
+JEV 绑定完成后、`fill()` 之前，用 `exp_db_summary` 的 `graph.edges`（`from/to/pairs`）**确定性合成**连接：
+
+1. `resolve_joins`：在**全图**（外键作无向边）上做连通性搜索——第一个关系所在分量为主分量，其它分量的
+   关系**被丢弃**；主分量内按最短路径接入，路径经过的未列出表成为**桥接表**（`max_bridges` 上限）。
+   连接种类取模板的 `join`，**模板未描述（含桥接表）用 `default_join: FULL`**。
+2. `attach_joins`：把清单改写成左深 `Join` 链（桥接表作为普通 Table 加入），`ON` 用真实外键列对
+   （复合键 AND），别名 `t1..tn`；被丢弃表的列槽由 `rebind_columns` 重选。
+
+`fill.join_strategy: synth`（默认）只在桥接超限等真问题时报 `join_invalid`；`cross` 退回逗号 FROM。
+执行校验另有 `fill.exec_seconds`（默认 20 s）墙钟预算，防止病态语句跑几百秒。
+
+实测：MINIDEV `qid 1476` 的 `transactions_1k` 无任何声明外键 → **被丢弃**，绑定到它的列槽重选到
+`yearmonth.Consumption`；`qid 1472` 模板未给种类 → `yearmonth FULL JOIN customers ON CustomerID`，
+执行 0.37 s（改造前同一题 708 s）；`frpm` + `satscores` 通过桥接 `schools` 连通并可执行。
+
+## 评测
+
+```powershell
+python scripts\evaluate.py --config configs\step1_bird_dev.yaml \
+    --records outputs\runs\step1_bird_minidev\step1_records.jsonl
+```
+
+输出 `outputs/reports/eval_report.md`（指标表 + 分库表 + 错因频次 + EX=0 案例）与
+`eval_details.json`（每题明细）。口径见 [docs/02-eval.md](docs/02-eval.md)：
+
+- **Schema Linking**：预测与 gold 都用同一套 AST 抽取（含 JOIN 谓词里的键列），比较
+  `table.column` 集合；列 SRR = "gold 列全被召回"的题占比，另给列/表的 P/R/F1（macro）。
+- **EX**（仅 BIRD）：两侧都执行，结果按行序无关多重集比较，忽略列名；数字 6 位小数、字符串 strip。
+- **错例分析**：按"有无 SQL / 执行失败 / 表差异 / 各子句列差异 / 聚合 / 过滤数 / 分组 / 排序 / LIMIT"
+  的顺序给多标签归因。
 
 ## 两个必须知道的坑
 
-1. **模板生成不能用推理模型**：`.env` 默认的 `deepseek-flash` 在这个 prompt 上把 4000 token 预算
-   全花在 reasoning 上、`content` 为空（`finish_reason=length`）。配置里显式指定
-   `template: deepseek-chat` 即可，3 秒返回 JSON。
+1. **模板生成要关掉推理模式**：模型由 `.env` 决定（`deepseek-flash`），但请求体里发
+   `"thinking": {"type": "disabled"}`（配置项 `template_llm.thinking`）。不关的话它会把这个 prompt 的
+   整个 completion 预算花在 reasoning 上、`content` 为空（`finish_reason=length`）；关掉后
+   1.5 s、392 tokens 返回完整 JSON。
 2. **JEV 网关偶发连接超时**（单次 20 s 上下），客户端重试 3 次；同题两个模板共享表级判定，
    列级判定按 `(表, 角色集合)` 复用，避免重复付费。

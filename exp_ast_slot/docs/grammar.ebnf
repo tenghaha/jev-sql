@@ -58,6 +58,9 @@ window_clause   ::= "WINDOW" name "AS" "(" window_spec ")"
                     { "," name "AS" "(" window_spec ")" }
 
 (* ------------------------------------------------------------------- FROM *)
+(* parsed as written; the stored AST flattens every FROM into a relation list:
+   from_relation { "," from_relation }, each item optionally carrying
+   "join": "INNER"|"LEFT"|"RIGHT"|"FULL"|"CROSS" and no ON/USING predicate *)
 from_item       ::= table_factor { join_clause }
 
 table_factor    ::= "(" query_expr ")" [ alias ] [ "(" name { "," name } ")" ]

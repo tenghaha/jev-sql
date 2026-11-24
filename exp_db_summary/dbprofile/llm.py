@@ -55,7 +55,7 @@ def _call(prompt: str, cfg: dict, max_tokens: int, timeout: float) -> str | None
     env = load_env(cfg["root"])
     api_key = env.get("OPENAI_API_KEY")
     base = (env.get("OPENAI_API_BASE") or "").rstrip("/")
-    model = cfg.get("llm_model") or env.get("OPENAI_API_MODEL")
+    model = env.get("OPENAI_API_MODEL")
     if not (api_key and base and model):
         print("[llm] missing OPENAI_API_KEY / OPENAI_API_BASE / OPENAI_API_MODEL")
         return None

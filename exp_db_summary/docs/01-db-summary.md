@@ -80,9 +80,10 @@ Spider2.0 的本地 SQLite 随数据集以 zip 形式发布，脚本第一次会
    `stats` 里分开记：`llm_calls`（**本次运行**的真实 API 调用）、`llm_cache_hits`、
    `llm_fallbacks`，以及 `summary_sources`（产物里每张卡的来源，重跑命中缓存时它仍是
    `{"llm": N}`，而 `llm_calls` 为 0）。
-4. **推理模型的 token 预算**：本机模型是 reasoning 模型，会先写 `reasoning_content` 再写答案。
-   第一版 `max_tokens=120` 时**回答为空**（`finish_reason=length`，token 全花在推理上）。
-   现在 `llm_max_tokens=600`，且当 `content` 为空时自动用 2× 预算重试一次。
+4. **关掉推理模式**：一句话的表摘要不是推理任务，请求体里带 `"thinking": {"type": "disabled"}`
+   （配置项 `llm_thinking`），模型仍由 `.env` 的 `OPENAI_API_MODEL` 决定。不关的话 reasoning
+   模型会先写 `reasoning_content`，`max_tokens` 一紧就**回答为空**（`finish_reason=length`）；
+   关掉后同样一句摘要约 2.6 s、几百 token。`llm_max_tokens=600` 与"空回答 2× 重试"仍保留作兜底。
 
 摘要 prompt（英文，输入含列名与样例，输出禁止列清单）：
 
@@ -127,8 +128,8 @@ Return only the sentence.
 
 ## 5. 全量 schema（与摘要同时产出）
 
-摘要是压缩视图，另有一份**列级全量 schema**，格式参照 `scripts/build_schema.py`
-（`jev/schema/bird_json.py`），由同一次遍历同时产出：
+摘要是压缩视图，另有一份**列级全量 schema**，格式沿用早期 `build_schema` 产物
+（该脚本已随 JEV 实验一并移除），由同一次遍历同时产出：
 
 ```json
 {"dataset": "BIRD", "split": "dev", "include_adjacent_tables": true,
@@ -146,7 +147,7 @@ Return only the sentence.
 
 与参考实现的差异（都是为了同时覆盖 BIRD 与 Spider2）：
 
-| 项 | 参考 `build_schema.py` | 这里 |
+| 项 | 早期 `build_schema`（已移除） | 这里 |
 |---|---|---|
 | 表/列清单 | BIRD `tables.json` | PRAGMA（`table_info`），Spider2 也有 |
 | 类型 | BIRD `column_types` | 有 `tables_json` 时用 BIRD 的类型（与参考一致），否则由声明类型归一化（integer/real/date/text） |
@@ -232,7 +233,8 @@ python -u scripts/build_db_summary.py --config configs\bird_dev.yaml --summarize
 | `summarizer` | `template` / `llm` |
 | `summary_max_chars` | 单表摘要硬上限（默认 160） |
 | `summary_max_words` | LLM 摘要词数上限（默认 18） |
-| `llm_max_tokens` | 单次调用的 completion 预算（默认 600，含推理 token） |
+| `llm_max_tokens` | 单次调用的 completion 预算（默认 600） |
+| `llm_thinking` | `enabled` / `disabled`；`disabled` 时请求体带 `"thinking": {"type": "disabled"}` |
 | `llm_concurrency` | 每库并发调用数（默认 6，本次用 12） |
 | `sample_rows` / `sample_values` | 采样行数 / 卡片保留的取值个数 |
 | `llm_max_tables` | 未缓存 LLM 调用的单次上限（0 = 不限） |

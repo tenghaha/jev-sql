@@ -34,7 +34,8 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from sqlast.intent import CARDINALITIES, cardinality_of  # noqa: E402
-from sqlast.lexer import tokenize  # noqa: E402
+from sqlast.lexer import tokenize
+from sqlast.parser import parse_sql  # noqa: E402
 
 
 def walk(node, out):
@@ -118,15 +119,39 @@ def check_invariants(nodes) -> list[str]:
     return problems
 
 
-def join_stats(nodes) -> int:
-    """Number of joins with no ON / USING (legal but worth counting)."""
-    n = 0
-    for node in nodes:
-        if node.get("type") == "Join" and not (
-                node.get("on") or node.get("using") or node.get("natural")
-                or node.get("kind") == "CROSS"):
-            n += 1
-    return n
+def dropped_join_stats(sql: str, dialect: str
+                       ) -> tuple[int, collections.Counter, int]:
+    """What the FROM flattening dropped, plus any ``Join`` left in the stored AST.
+
+    ``flatten_from`` removes join predicates by design, so the literals they hold
+    can never appear in the stored AST.  Re-parsing without flattening tells the
+    audit exactly which literals those are, so they are subtracted instead of
+    showing up as a conservation failure.
+
+    Returns ``(predicates, dropped_literals, joins_seen)`` where ``joins_seen`` is
+    the number of ``Join`` nodes in the *raw* parse (the stored AST must have 0).
+    """
+    raw, _ = parse_sql(sql, dialect=dialect, flatten=False)
+    dropped: collections.Counter = collections.Counter()
+    predicates = 0
+    joins = 0
+
+    def visit(node):
+        nonlocal predicates, joins
+        if isinstance(node, dict):
+            if node.get("type") == "Join":
+                joins += 1
+                if node.get("on") is not None or node.get("using") or node.get("natural"):
+                    predicates += 1
+                    dropped.update(ast_literals(walk(node.get("on"), [])))
+            for value in node.values():
+                visit(value)
+        elif isinstance(node, list):
+            for value in node:
+                visit(value)
+
+    visit(raw)
+    return predicates, dropped, joins
 
 
 def main() -> int:
@@ -144,6 +169,7 @@ def main() -> int:
     for path in files:
         split = os.path.basename(path)[4:-6]
         n = lit_bad = struct_bad = explained = joinless = 0
+        dropped_preds = dropped_lits = 0
         examples: list[str] = []
         for line in open(path, encoding="utf-8"):
             rec = json.loads(line)
@@ -157,16 +183,21 @@ def main() -> int:
             allow = collections.Counter()
             allow.update({("string", s): c for s, c in ex_str.items()})
             allow.update({("number", s): c for s, c in ex_num.items()})
-            missing = (want - got) - allow
+            # literals inside dropped join predicates can never be in the AST
+            preds, dropped, raw_joins = dropped_join_stats(rec["sql"], rec["dialect"])
+            dropped_preds += preds
+            dropped_lits += sum(dropped.values())
+            joinless += sum(1 for n in nodes if n.get("type") == "Join")
+            missing = (want - got) - allow - dropped
             extra = got - want
             explained += sum(((want - got) & allow).values())
+            explained += sum(((want - got) & dropped).values())
             if missing or extra:
                 lit_bad += 1
                 if len(examples) < args.show:
                     examples.append(f"{rec['id']} missing={dict(missing)} "
                                     f"extra={dict(extra)} | {rec['sql'][:140]!r}")
             probs = check_invariants(nodes)
-            joinless += join_stats(nodes)
             if probs:
                 struct_bad += 1
                 if len(examples) < args.show:
@@ -176,7 +207,8 @@ def main() -> int:
         grand_explained += explained
         print(f"{split:26s} {n:6d} asts  literal-mismatch={lit_bad:<3d} "
               f"invariant-violation={struct_bad:<3d} explained-atoms={explained:<5d} "
-              f"joins-without-predicate={joinless}")
+              f"dropped-join-predicates={dropped_preds} "
+              f"dropped-join-literals={dropped_lits} leftover-joins={joinless}")
         for ex in examples:
             print("    ", ex)
     print(f"\ntotal {grand_n} ASTs, {grand_bad} problems, "

@@ -100,7 +100,7 @@ python -m sqlast.cli parse --config configs/datasets.yaml --split bird_dev --spa
 角色只有 5 个，映射是一张表：
 
 ```python
-_CLAUSE_ROLE = {"join": "JOINKEY", "where": "FILTER", "having": "FILTER",
+_CLAUSE_ROLE = {"where": "FILTER", "having": "FILTER",
                 "qualify": "FILTER", "group": "DIMENSION", "select": "MEASURE",
                 "order": "SORT", "window_partition": "DIMENSION",
                 "window_order": "SORT"}

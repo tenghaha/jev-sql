@@ -6,7 +6,7 @@
    表之间怎么连"，**不提供整表的列清单**（省 token）。每张表的一句话摘要由 **LLM 生成**
    （`deepseek-flash`，1,084 表全部 `summary_source: "llm"`，0 回退），平均 ~93 字符/表。
 2. **全量 schema**：每个库的**列级** schema（列名/类型/样例/date_format/主键/邻接表），格式与
-   `scripts/build_schema.py` 一致，供后需要精确列信息的阶段直接使用。
+   早期 `build_schema` 产物一致（该脚本已随 JEV 实验移除），供后需要精确列信息的阶段直接使用。
 
 本阶段不组装 prompt、不做端到端推理。
 
@@ -109,7 +109,8 @@ outputs/        db_summary/*.json（压缩视图）· schema/*.json（全量 sch
   列样例每表一条 `SELECT * LIMIT 200`，窗口内为空再定向取首个非空值。
 - 摘要两种实现：`llm`（当前产物，`.env` 的 OpenAI 兼容接口 + 缓存 + 并发 + 预算闸门 + 失败回退）
   与 `template`（确定性回退）。两者产物 schema 相同，只有 `summary_source` 不同。
-  模型是 reasoning 模型，`max_tokens` 必须留出推理空间（120 时回答为空，现为 600 且空回答自动 2× 重试）。
+  一句话摘要不是推理任务，请求体里带 `"thinking": {"type": "disabled"}`（`llm_thinking`）关掉推理；
+  模型仍由 `.env` 决定。`llm_max_tokens=600` 与"空回答 2× 重试"保留作兜底。
 - 连通图只来自**声明的外键**（`edge_source: "foreign_key"`），不做任何启发式补边。
 
 ## 已知限制（详见 doc）

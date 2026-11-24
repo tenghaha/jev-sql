@@ -7,7 +7,8 @@ import os
 import sqlite3
 import time
 
-from .fill import bind_column_slots, bind_table_slots, fill
+from .fill import bind_column_slots, bind_table_slots, fill, rebind_columns
+from .joinsynth import attach_joins
 from .render import RenderError, to_sql
 from .template import generate_templates
 
@@ -44,7 +45,7 @@ def run_question(record: dict, summaries: dict, schemas: dict, cfg: dict,
     generated = generate_templates(cards, question, evidence, cfg)
     candidates = []
     for bundle in generated["templates"]:
-        candidates.append(_fill_one(bundle, cards, schema, db_id, question,
+        candidates.append(_fill_one(bundle, cards, schema, summary, db_id, question,
                                     evidence, cfg, started))
     return {
         "question_id": question_id,
@@ -59,8 +60,9 @@ def run_question(record: dict, summaries: dict, schemas: dict, cfg: dict,
     }
 
 
-def _fill_one(bundle: dict, cards: list[dict], schema: dict, db_id: str,
-              question: str, evidence: str, cfg: dict, started: float) -> dict:
+def _fill_one(bundle: dict, cards: list[dict], schema: dict, summary: dict,
+              db_id: str, question: str, evidence: str, cfg: dict,
+              started: float) -> dict:
     out = {"index": bundle["index"], "kind": bundle.get("kind")}
     if "error" in bundle:
         out.update(status="template_failed", error=bundle["error"], sql=None)
@@ -83,7 +85,36 @@ def _fill_one(bundle: dict, cards: list[dict], schema: dict, db_id: str,
         out.update(sql=None, status="column_fill_failed")
         return out
 
-    filled, unresolved = fill(template, values, tables["selected"],
+    # the template lists relations only: derive the connections from the database
+    strategy = str((cfg.get("fill") or {}).get("join_strategy", "synth")).lower()
+    default_kind = str((cfg.get("fill") or {}).get("default_join", "FULL")).upper()
+    max_bridges = int((cfg.get("fill") or {}).get("max_bridges", 4))
+    attach = {"ok": True, "problems": [], "plans": [], "template": template,
+              "dropped": [], "bridges": []}
+    if strategy == "synth":
+        attach = attach_joins(template, tables["selected"], summary,
+                              default_kind=default_kind, max_bridges=max_bridges)
+        if attach["dropped"]:
+            columns = rebind_columns(columns, attach["dropped"])
+            out["columns"] = columns
+    out["join_plan"] = {"strategy": strategy, "default_kind": default_kind,
+                        "ok": attach["ok"], "problems": attach["problems"],
+                        "dropped_tables": attach["dropped"],
+                        "bridges": attach["bridges"],
+                        "plans": [{"path": plan.get("path"),
+                                   "base": plan.get("base"),
+                                   "tables": plan.get("tables"),
+                                   "edges": plan.get("plan"),
+                                   "bridges": plan.get("bridges"),
+                                   "dropped": plan.get("dropped"),
+                                   "dropped_duplicates": plan.get("dropped_duplicates")}
+                                  for plan in attach["plans"]]}
+    mode = str((cfg.get("fill") or {}).get("join_check", "strict")).lower()
+    if strategy == "synth" and mode == "strict" and not attach["ok"]:
+        out.update(sql=None, status="join_invalid")
+        return out
+
+    filled, unresolved = fill(attach["template"], values, tables["selected"],
                               columns["selected"])
     out["unresolved_sids"] = unresolved
     if unresolved:
@@ -100,22 +131,42 @@ def _fill_one(bundle: dict, cards: list[dict], schema: dict, db_id: str,
 
 
 def _execute(sql: str, cfg: dict, db_id: str) -> dict:
-    """Run the statement read-only to record validity and the row count."""
+    """Run the statement read-only to record validity and the row count.
+
+    A wall-clock budget aborts pathological statements (a cartesian product over
+    two large tables measured 699 s before this guard existed).
+    """
     db_path = os.path.join(cfg["databases_dir"], db_id, f"{db_id}.sqlite")
     if not os.path.exists(db_path):
         return {"ok": None, "error": "database file not found"}
+    budget = float((cfg.get("fill") or {}).get("exec_seconds", 20))
     limit = int((cfg.get("fill") or {}).get("max_rows", 1000))
+    started = time.perf_counter()
+    box = {"aborted": False}
+
+    def guard():
+        if time.perf_counter() - started > budget:
+            box["aborted"] = True
+            return 1                      # non-zero aborts the statement
+        return 0
+
     try:
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)
         try:
+            con.set_progress_handler(guard, 10000)
             cur = con.execute(sql)
             rows = cur.fetchmany(limit + 1)
         finally:
             con.close()
-        return {"ok": True, "rows": min(len(rows), limit),
-                "truncated": len(rows) > limit}
     except Exception as exc:  # noqa: BLE001 - any SQL error is a signal here
+        if box["aborted"]:
+            return {"ok": False, "aborted": True, "reason": "budget",
+                    "seconds": round(time.perf_counter() - started, 2),
+                    "error": f"aborted after {budget:.0f}s budget"}
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:300]}
+    return {"ok": True, "rows": min(len(rows), limit),
+            "truncated": len(rows) > limit,
+            "seconds": round(time.perf_counter() - started, 2)}
 
 
 def _best_index(candidates: list[dict]) -> int | None:

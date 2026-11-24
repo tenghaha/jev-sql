@@ -24,8 +24,8 @@ import json
 from .llm import jev_call
 from .template import collect_slots
 
-__all__ = ["fill", "bind_table_slots", "bind_column_slots", "slot_context",
-           "column_slot_scopes", "slot_usage", "column_slot_usage"]
+__all__ = ["fill", "bind_table_slots", "bind_column_slots", "rebind_columns",
+           "slot_context", "column_slot_scopes", "slot_usage", "column_slot_usage"]
 
 _NUMERIC = {"integer", "real", "number", "float", "decimal", "double", "numeric"}
 _AGG_NUMERIC = {"SUM", "AVG", "TOTAL", "MEDIAN", "STDDEV", "VARIANCE"}
@@ -197,26 +197,37 @@ def column_slot_scopes(template: dict, table_bindings: dict) -> dict[int, list[s
 # slot wording used inside the questions
 # ---------------------------------------------------------------------------
 def slot_usage(template: dict, sid: int) -> str:
-    """Wording for a TABLE slot: alone in FROM, one side of a join, or a subquery."""
+    """Wording for a TABLE slot: its position in the FROM relation list.
+
+    FROM is a plain list (connections are resolved later), so the useful signal is
+    the position: "relation 2 of 3 listed in FROM".  A ``join`` kind, when the
+    template carries one, is spelled out.
+    """
     found = {"text": "a relation of the query"}
 
-    def walk(node, parent=None):
+    def walk(node):
         if isinstance(node, dict):
-            if node.get("type") == "Table":
-                name = node.get("name")
-                if isinstance(name, dict) and name.get("sid") == sid:
-                    if parent and parent.get("type") == "Join":
-                        found["text"] = ("one side of a join; the query compares a key "
-                                         "across two relations")
-                    elif parent and parent.get("type") == "Query":
-                        found["text"] = "the single relation of a subquery"
-                    else:
-                        found["text"] = "the relation the query selects from"
+            if node.get("type") == "Select":
+                items = node.get("from") or []
+                for index, item in enumerate(items):
+                    name = item.get("name")
+                    if isinstance(item, dict) and item.get("type") == "Table" and \
+                            isinstance(name, dict) and name.get("sid") == sid:
+                        kind = str(item.get("join") or "").upper()
+                        total = len(items)
+                        text = (f"relation {index + 1} of {total} listed in FROM"
+                                if total > 1 else "the only relation in FROM")
+                        if kind and kind != "INNER":
+                            text += f" (joined with {kind})"
+                        elif kind == "INNER" and total > 1:
+                            text += " (joined with the previous relations)"
+                        found["text"] = text
+                        return
             for value in node.values():
-                walk(value, node)
+                walk(value)
         elif isinstance(node, list):
             for value in node:
-                walk(value, parent)
+                walk(value)
 
     walk(template)
     return found["text"]
@@ -459,6 +470,40 @@ def _select_columns(slots: dict, context: dict) -> dict[int, dict]:
     return selected
 
 
+def rebind_columns(columns: dict, dropped: list[str]) -> dict:
+    """Re-pick the column slots whose relation the join planner dropped.
+
+    Only slots bound to a dropped table move; they take the best remaining
+    positive candidate (or the recorded ``best``) and are flagged ``rebound``.
+    Slots with nothing left are removed, so the candidate fails loudly with
+    ``unresolved_slots`` instead of emitting a column from a missing table.
+    """
+    if not dropped:
+        return columns
+    dropped_set = set(dropped)
+    slots = columns.get("slots") or {}
+    selected = dict(columns.get("selected") or {})
+    rebound: list[dict] = []
+    for sid, bound in list(selected.items()):
+        if bound.get("table") not in dropped_set:
+            continue
+        info = slots.get(sid) or slots.get(str(sid)) or {}
+        pool = [p for p in info.get("positives") or [] if p["table"] not in dropped_set]
+        if not pool and info.get("best") and info["best"]["table"] not in dropped_set:
+            pool = [info["best"]]
+        if not pool:
+            selected.pop(sid)
+            rebound.append({"sid": sid, "from": f"{bound['table']}.{bound['column']}",
+                            "to": None})
+            continue
+        pick = max(pool, key=lambda row: row["noul"])
+        selected[sid] = {"table": pick["table"], "column": pick["column"],
+                         "noul": pick["noul"], "fallback": False, "rebound": True}
+        rebound.append({"sid": sid, "from": f"{bound['table']}.{bound['column']}",
+                        "to": f"{pick['table']}.{pick['column']}"})
+    return {**columns, "selected": selected, "rebound": rebound}
+
+
 # ---------------------------------------------------------------------------
 # binding everything into a renderable AST
 # ---------------------------------------------------------------------------
@@ -487,6 +532,13 @@ def fill(template: dict, values: dict, table_bindings: dict, column_bindings: di
         for table_node in _iter_from(from_items):
             name = table_node.get("name")
             if not (isinstance(name, dict) and name.get("type") == "Slot"):
+                # a bridge table added by the join planner carries a real name
+                parts = (name or {}).get("parts") or []
+                if parts:
+                    if not table_node.get("alias"):
+                        counter[0] += 1
+                        table_node["alias"] = f"t{counter[0]}"
+                    scope.setdefault(parts[0], table_node["alias"])
                 continue
             if id(table_node) not in alias_by_node:
                 alias = table_node.get("alias")

@@ -5,7 +5,7 @@ Two independent checks per gold query:
 1. **Residue scan** - the template must contain
    no ``Column`` node, no ``Literal`` of kind string/number, no
    ``TypedLiteral``, every ``Table.name`` must be a ``Slot``, and the column
-   lists that the AST keeps as bare strings (``JOIN ... USING``, ``* EXCEPT``,
+   lists that the AST keeps as bare strings (``* EXCEPT``, 
    ``* REPLACE ... AS c``) must be slots too.
 
 2. **Rename invariance** - rename every table part, column name, literal value,
@@ -67,9 +67,7 @@ def residue(template: dict) -> list[str]:
             if not (isinstance(name, dict) and name.get("type") == "Slot"):
                 problems.append("Table with a real name")
         elif t == "Join":
-            for v in n.get("using") or []:
-                if not (isinstance(v, dict) and v.get("type") == "Slot"):
-                    problems.append("USING column as a bare string")
+            problems.append("Join node (FROM must be a relation list)")
         elif t == "SelectItem" and isinstance(n.get("star"), dict):
             star = n["star"]
             for key in ("except", "exclude"):
@@ -94,7 +92,7 @@ def string_leaves(template: dict) -> collections.Counter:
         for k, v in n.items():
             if isinstance(v, str) and k not in ("type", "role", "kind", "alias",
                                                 "name", "op", "desc", "test",
-                                                "ref", "field", "path"):
+                                                "ref", "field", "path", "join"):
                 out[f"{n.get('type')}.{k}"] += 1
     return out
 
@@ -141,8 +139,6 @@ class _Renamer:
             key = "field" if t == "FieldAccess" else "path"
             if isinstance(node.get(key), str):
                 node[key] = self.token()
-        elif t == "Join" and node.get("using"):
-            node["using"] = [self.token() for _ in node["using"]]
         elif t == "SelectItem" and isinstance(node.get("star"), dict):
             star = node["star"]
             for key in ("except", "exclude"):

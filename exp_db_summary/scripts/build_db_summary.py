@@ -29,7 +29,7 @@ Output: two JSON documents per config, produced in the same pass over the
 databases:
     <output_path>         table cards + connectivity graph (compressed view)
     <schema_output_path>  full column-level schema (same shape as
-                          scripts/build_schema.py)
+                          the earlier build_schema artifact)
 See docs/01-db-summary.md.
 """
 

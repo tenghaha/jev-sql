@@ -9,9 +9,13 @@ Pipeline per question (see ``slotpipe.pipeline``):
 2. **table slots** - JEV ``noul`` question per candidate table, state = table cards.
 3. **column slots** - JEV ``noul`` question per column, one request per selected
    table, state = that table's column-level schema.
-4. **render** - bind the filled slots and unparse the AST to a SQLite statement.
+4. **join resolution** - the template lists relations only, so the connections are
+   derived from the stage-1 summary: every pair of relations must share a declared
+   foreign key, and the join predicates are synthesised from those key pairs.
+5. **render** - bind the filled slots and unparse the AST to a SQLite statement.
 
 Entry point: ``scripts/run_step1.py``; design notes in ``docs/01-step1.md``.
 """
 
-__all__ = ["config", "fill", "llm", "pipeline", "render", "template"]
+__all__ = ["config", "fill", "joincheck", "joinsynth", "llm", "pipeline", "render",
+           "template"]

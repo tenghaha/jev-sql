@@ -34,6 +34,7 @@ import traceback
 
 from .ast_json import prune
 from .dataset import iter_records, load_splits
+from .fromflat import flatten_from
 from .intent import CARDINALITIES, annotate_intent
 from .parser import ParseError, Unsupported, parse_sql
 
@@ -72,21 +73,32 @@ def cmd_parse(args) -> int:
         errors: collections.Counter = collections.Counter()
         error_examples: dict[str, list[str]] = {}
         rules: collections.Counter = collections.Counter()
+        join_kinds: dict[str, int] = {}
+        dropped_predicates = dropped_literals = 0
         ok = 0
         for rec in iter_records(split):
             sql = rec["sql"]
             base = {k: rec[k] for k in ("id", "split", "db_id", "dialect")}
             try:
-                ast, hits = parse_sql(sql, dialect=rec["dialect"], spans=args.spans)
+                ast, hits = parse_sql(sql, dialect=rec["dialect"], spans=args.spans,
+                                      flatten=False)
+                fromflat = flatten_from(ast)      # FROM -> relation list, drops joins
                 annotate_intent(ast)
                 rules.update(hits)
                 for stmt in ast.get("stmts") or []:
                     if stmt.get("type") == "Query":
                         cardinality[stmt.get("cardinality", "?")] += 1
                 ok += 1
+                for kind, count in fromflat["kinds"].items():
+                    join_kinds[kind] = join_kinds.get(kind, 0) + count
+                dropped_predicates += fromflat["predicates"]
+                dropped_literals += fromflat["literals"]
                 row = dict(base, status="ok", sql=sql,
                            question=rec["question"], evidence=rec["evidence"],
-                           ast=ast)
+                           ast=ast,
+                           dropped_join_predicates=fromflat["predicates"],
+                           dropped_join_literals=fromflat["literals"],
+                           join_kinds=fromflat["kinds"] or None)
             except (ParseError, Unsupported) as exc:
                 sig = _error_signature(exc)
                 errors[sig] += 1
@@ -122,6 +134,9 @@ def cmd_parse(args) -> int:
             "coverage": round(ok / n, 4) if n else 0.0,
             "seconds": round(time.time() - t0, 2),
             "cardinality": dict(cardinality),
+            "join_kinds": dict(sorted(join_kinds.items())),
+            "dropped_join_predicates": dropped_predicates,
+            "dropped_join_literals": dropped_literals,
             "error_clusters": [{"signature": s, "count": c,
                                 "examples": error_examples[s]}
                                for s, c in errors.most_common()],
@@ -295,8 +310,7 @@ def cmd_roles(args) -> int:
                 {"roles": list(ROLES), "kinds": list(KINDS), "spec": ROLE_SPEC,
                  "slot_node": {"type": "Slot", "role": "one of ROLES",
                                "kind": "one of KINDS", "sid": "1..n per query"},
-                 "clause_map": {"every table reference": "TABLE",
-                                "JOIN ... ON/USING": "JOINKEY",
+                 "clause_map": {"every relation in the FROM list": "TABLE",
                                 "IN/EXISTS/=(SELECT ...) subquery projection": "JOINKEY",
                                 "SELECT (aggregated or not)": "MEASURE",
                                 "inside an aggregate (any clause)": "MEASURE",

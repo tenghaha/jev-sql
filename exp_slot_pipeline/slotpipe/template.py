@@ -18,6 +18,7 @@ __all__ = ["build_prompt", "generate_templates", "validate_bundle",
 
 ROLES = ("TABLE", "JOINKEY", "MEASURE", "DIMENSION", "FILTER", "SORT")
 KINDS = ("table", "column", "value", "field")
+_JOIN_KINDS = ("INNER", "LEFT", "RIGHT", "FULL", "CROSS")
 
 #: lenient aliases for node/field names models tend to invent
 _TYPE_ALIASES = {
@@ -35,12 +36,11 @@ _SPEC = """AST node kinds (JSON objects, "type" is required; omit optional field
 
 Query     {"type":"Query","cardinality":"SINGLE|TOP_K|GROUPED|LIST|SET","with":null,
            "body":<Select|SetOp>,"order_by":[OrderItem],"limit":Limit,"offset":null}
-Select    {"type":"Select","distinct":false,"items":[SelectItem],"from":[Table|Join],
+Select    {"type":"Select","distinct":false,"items":[SelectItem],"from":[Table,...],
            "where":<expr>,"group_by":[<expr>],"having":<expr>}
 SelectItem{"type":"SelectItem","expr":<expr>,"alias":"name"} | {"type":"SelectItem","star":{}}
-Table     {"type":"Table","name":<TABLE slot>,"alias":"t1"}
-Join      {"type":"Join","kind":"INNER|LEFT","left":<Table|Join>,"right":<Table|Join>,
-           "on":<expr>,"using":null,"natural":null}
+Table     {"type":"Table","name":<TABLE slot>,"alias":"t1",
+           "join":"INNER|LEFT|RIGHT|FULL|CROSS"}  ("join" optional, see rule 7)
 SetOp     {"type":"SetOp","op":"UNION|INTERSECT|EXCEPT","all":false,"l":<body>,"r":<body>}
 CTE       {"type":"CTE","name":"c1","body":<Query>}
 OrderItem {"type":"OrderItem","expr":<expr>,"desc":true}
@@ -70,8 +70,8 @@ _RULES = """Hard rules:
    LIMIT count) becomes a value slot of kind "value", and the data itself goes into
    that slot's "value" field. Data must not appear anywhere else.
 3. Do not write "sid" - slot ids are assigned by the caller in traversal order.
-4. Roles: TABLE for relations; JOINKEY for join predicates and for the key compared
-   through IN/=/(SELECT ...) subqueries; MEASURE for every projected column and every
+4. Roles: TABLE for relations; JOINKEY for the key compared through
+   IN/=/(SELECT ...) subqueries; MEASURE for every projected column and every
    aggregate argument; DIMENSION for GROUP BY keys; FILTER for WHERE/HAVING
    predicates, for the LIMIT count, and for values compared against a column; SORT
    for ORDER BY keys.
@@ -81,7 +81,14 @@ _RULES = """Hard rules:
    example "eligible free rate = free meal count / enrollment"), reproduce that
    computation as the same arithmetic over MEASURE slots, with FILTER slots for the
    conditions it mentions. Do not replace a defined computation by some other single
-   column, and do not invent a computation the evidence does not support."""
+   column, and do not invent a computation the evidence does not support.
+7. FROM is a plain list of the relations the query needs - never a join tree and
+   never a join predicate: the connections are resolved later from the database
+   itself, so "which column joins which" is not your decision. Put every relation
+   as one Table item of "from", in the order they should be combined. Optionally
+   set "join" on a relation when the question needs an outer join
+   (LEFT/RIGHT/FULL) or an explicit CROSS; omit it for the usual inner join.
+   Only list relations that the cards say exist for this question."""
 
 _SIMPLE_RULES = """This template must be SIMPLE:
 - exactly one SQL statement: one Query whose body is one Select (no set operation);
@@ -195,7 +202,8 @@ def validate_template(data: dict, cfg: dict, kind: str) -> dict:
         raise ValueError("top node must be Script")
     _check_shapes(template, 1)
     values = _number_slots(template)
-    _check_template(template, 1, values)
+    _check_template(template, 1, values,
+                    int((cfg.get("fill") or {}).get("max_relations", 4)))
     if kind == "simple":
         _check_simple(template)
     return {"index": 1, "template": template, "values": values}
@@ -308,7 +316,8 @@ def _normalise(node):
     return {k: v for k, v in node.items() if v is not None}
 
 
-def _check_template(template: dict, index: int, values: dict) -> None:
+def _check_template(template: dict, index: int, values: dict,
+                    max_relations: int = 4) -> None:
     if not template.get("stmts"):
         raise ValueError(f"template {index}: Script has no stmts")
     slots = collect_slots(template, [])
@@ -326,6 +335,44 @@ def _check_template(template: dict, index: int, values: dict) -> None:
     if not table_sids:
         raise ValueError(f"template {index}: no TABLE slot - a query needs a relation")
     _check_schema_free(template, index, table_sids)
+    _check_from_lists(template, index, max_relations)
+
+
+def _check_from_lists(node, index: int, max_relations: int) -> None:
+    """FROM must be a plain relation list with a valid join kind on each item."""
+    if isinstance(node, dict):
+        if node.get("type") == "Join":
+            raise ValueError(f"template {index}: Join node - FROM must be a relation "
+                             "list, connections are resolved afterwards")
+        if node.get("type") == "Select":
+            items = node.get("from") or []
+            for item in items:
+                if item.get("type") == "Join":
+                    raise ValueError(f"template {index}: Join node in FROM - list the "
+                                     "relations instead (connections are resolved later)")
+            relations = [it for it in items if it.get("type") in
+                         ("Table", "DerivedTable", "Unnest", "TableFunction")]
+            if not relations:
+                raise ValueError(f"template {index}: Select without relations")
+            if len(relations) > max_relations:
+                raise ValueError(f"template {index}: {len(relations)} relations in one "
+                                 f"FROM (limit {max_relations})")
+            if relations[0].get("join"):
+                raise ValueError(f"template {index}: the first relation must not carry "
+                                 f"a join kind ({relations[0]['join']!r})")
+            for item in relations[1:]:
+                kind = str(item.get("join") or "INNER").upper()
+                if kind not in _JOIN_KINDS:
+                    raise ValueError(f"template {index}: bad join kind {kind!r}")
+            for item in items:
+                if item.get("on") or item.get("using") or item.get("natural"):
+                    raise ValueError(f"template {index}: a FROM item carries a join "
+                                     "predicate - connections are resolved afterwards")
+        for value in node.values():
+            _check_from_lists(value, index, max_relations)
+    elif isinstance(node, list):
+        for value in node:
+            _check_from_lists(value, index, max_relations)
 
 
 def _check_schema_free(node, index: int, table_sids: set) -> None:

@@ -41,6 +41,24 @@ python tools\verify_roles.py                                              # 角�
 python -m sqlast.cli show --sql "SELECT COUNT(DISTINCT x) FROM t WHERE a = 1" --dialect sqlite --roles
 ```
 
+## FROM 的存储形态：关系清单（不含连接）
+
+解析器仍完整支持 `JOIN`，但**落盘 AST 里的 FROM 只是一张关系清单**，连接细节（`ON`/`USING`/`NATURAL`
+的键）被 `sqlast/fromflat.py` 丢弃，只保留每一项的 `join` 种类：
+
+```json
+"from": [
+  {"type":"Table","name":{"parts":["students"]},"alias":"s"},
+  {"type":"Table","name":{"parts":["enrollments"]},"alias":"e","join":"INNER"},
+  {"type":"Table","name":{"parts":["courses"]},"alias":"c","join":"LEFT"}
+]
+```
+
+理由：连接键是**目标数据库**的属性，不是问题的属性；把它留在模板里会让"生成模板"被迫决定 join 路径
+与键（实测会在小库上退化成笛卡尔积）。连接改由下游用 `exp_db_summary` 的外键事实确定性恢复。
+丢弃的谓词与字面量都**计数上报**（dev 1,428 / 36，train 9,581 / 37，spider2_lite 455 / 32），
+`tools/verify_ast.py` 把它们作为"已解释损失"扣除，保真度仍是 0 problems。
+
 ## 核心结构：枝干保留，表/列/取值换成槽
 
 ```
@@ -59,8 +77,8 @@ Query                                        Query  cardinality=TOP_K
 
 | role | 来源子句 | kind |
 |---|---|---|
-| `TABLE` | `FROM` / `JOIN` 的每个表引用 | table |
-| `JOINKEY` | `JOIN ... ON` / `USING`；`IN`/`=`/`EXISTS` 子查询投影 | column |
+| `TABLE` | `FROM` 关系清单里的每一项 | table |
+| `JOINKEY` | `IN`/`=`/`EXISTS` 子查询投影（FROM 已压平，连接键不进 AST） | column |
 | `MEASURE` | `SELECT` 列表的每个列/值；聚合函数内部的列 | column / value |
 | `DIMENSION` | `GROUP BY` 键（及窗口 `PARTITION BY`、`DISTINCT ON`） | column / value |
 | `FILTER` | `WHERE`/`HAVING`/`QUALIFY` 谓词；`LIMIT`/`OFFSET` 计数 | column / value |
@@ -81,12 +99,12 @@ dev 分布：`LIST` 35.7% · `SINGLE` 34.0% · `TOP_K` 17.5% · `SET` 10.8% · `
 
 | 读数 | 值 |
 |---|---|
-| 槽位数 / 每条查询 | dev 14,796（9.65）；train 89,829（9.53）；Spider2 45.9–56.9 |
-| 槽位构成（dev） | column 8,121 · value 3,598 · table 3,077 |
-| 列槽角色（dev） | `JOINKEY` 37% · `MEASURE` 31% · `FILTER` 27% · `SORT` 3.4% · `DIMENSION` 1.7% |
-| 取值槽位置（dev） | 过滤 73.7% · 投影 21.9% · join 3.0% · 排序 1.1% |
+| 槽位数 / 每条查询 | dev 11,871（7.74）；train 70,411（7.47）；Spider2 41.8–51.3 |
+| 槽位构成（dev） | column 5,232 · value 3,562 · table 3,077 |
+| 列槽角色（dev） | `MEASURE` 47.5% · `FILTER` 42.3% · `SORT` 5.2% · `DIMENSION` 2.6% · `JOINKEY` 2.4% |
+| 取值槽位置（dev） | 过滤 74.5% · 投影 22.2% · 子查询键 2.0% · 排序 1.1% |
 | 跨库模板迁移（BIRD train → dev，库完全不重叠） | 名字保留 **0.0%** → 列→角色 **0.1%** → 表/列/取值全槽化 **31.8%** |
-| `JOINKEY` 落在 PK/FK | dev 94.2%，train 91.9% |
+| `JOINKEY` 落在 PK/FK | dev 47/118（子查询键口径），train 228/518 |
 | `SUM/AVG` 绑到 schema 的 text 列 | dev 4.8%（BIRD 已知数据性质：数值存在 text 列里） |
 
 ## 文档
@@ -114,7 +132,7 @@ outputs/reports/          覆盖率报告 · 角色报告 · 汇总 JSON
 
 | split | 方言 | 条数 | 解析 | 结构特征（该 split 的触发次数） |
 |---|---|---:|---:|---|
-| bird_dev | sqlite | 1534 | 100% | JOIN 1427、子查询 71、CTE 13、窗口 5、集合运算 3 |
+| bird_dev | sqlite | 1534 | 100% | JOIN 1427（压平，谓词丢弃 1428）、子查询 71、CTE 13、窗口 5、集合运算 3 |
 | bird_train | sqlite | 9428 | 100% | JOIN 9542、`USING` 18、集合运算 24、子查询 488 |
 | bird_minidev_sqlite | sqlite | 500 | 100% | 与 dev 同构 |
 | bird_minidev_mysql | mysql | 500 | 100% | 反引号 + `LIMIT a,b` + `NOTNULL` |
