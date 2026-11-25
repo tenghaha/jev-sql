@@ -1,0 +1,18 @@
+# Derived from gt_role_choice_minidev.yaml for independent relevance decisions.
+dataset: BIRD
+split: minidev
+db_summary_path: exp_db_summary/outputs/db_summary/bird_minidev.json
+schema_path: exp_db_summary/outputs/schema/bird_minidev.json
+questions_path: BIRD/MINIDEV/mini_dev_sqlite.json
+databases_dir: BIRD/MINIDEV/dev_databases
+output_dir: outputs/runs/gt_relevance_minidev
+jev:
+  model: typesafe-ai/jev
+  endpoint_env: JEV_API_BASE
+  api_key_env: AI_GATEWAY_API_KEY
+  timeout: 90
+  retries: 2
+relevance:
+  table_threshold: 0.5
+  column_threshold: 0.5
+  sample_chars: 80
