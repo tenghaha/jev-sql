@@ -312,35 +312,43 @@ def bind_table_slots(template: dict, cards: list[dict], db_id: str, question: st
     result = {"ok": True, "slots": {}, "num_questions": len(questions),
               "usage_tokens": answer.get("usage")}
     for sid in usages:
-        positives = []
+        rows = []
         for index, card in enumerate(cards, start=1):
             noul = round(_noul(answer["answers"].get(f"s1_{sid}_t{index}")), 4)
-            if noul >= threshold:
-                positives.append({"table": card["name"], "noul": noul})
-        positives.sort(key=lambda row: (-row["noul"], row["table"]))
+            rows.append({"table": card["name"], "noul": noul})
+        rows.sort(key=lambda row: (-row["noul"], row["table"]))
+        passed = [row for row in rows if row["noul"] >= threshold]
+        best = rows[0] if rows else None
+        if not passed and best is not None:
+            # every table scored below the threshold: the slot still gets its argmax
+            # as the single candidate, exactly like the column stage
+            passed = [dict(best, fallback=True)]
         result["slots"][sid] = {"role": "TABLE", "usage": usages[sid],
-                                "positives": positives}
+                                "positives": passed, "best": best,
+                                "fallback": bool(passed and passed[0].get("fallback"))}
     result["selected"] = _select_tables(result["slots"])
     return result
 
 
 def _select_tables(slots: dict) -> dict[int, str]:
-    """One table per slot: prefer unused tables, fall back to the best candidate."""
+    """One table per slot: highest noul, preferring a table no other slot uses.
+
+    A slot's candidates are the tables that reached the threshold; when none did the
+    binder already put that slot's argmax in ``positives`` (``fallback``), so a slot
+    with a scored table always resolves to exactly one - there is no cross-slot
+    borrowing any more (that silently bound two slots to the same table).
+    """
     selected: dict[int, str] = {}
     used: set[str] = set()
-    first_positive: str | None = None
     for sid in sorted(slots):
         positives = slots[sid]["positives"]
-        if positives and first_positive is None:
-            first_positive = positives[0]["table"]
+        if not positives:
+            continue
         pick = next((row["table"] for row in positives if row["table"] not in used), None)
-        if pick is None and positives:
-            pick = positives[0]["table"]
         if pick is None:
-            pick = first_positive
-        if pick is not None:
-            selected[sid] = pick
-            used.add(pick)
+            pick = positives[0]["table"]
+        selected[sid] = pick
+        used.add(pick)
     return selected
 
 
@@ -437,22 +445,28 @@ def bind_column_slots(template: dict, table_bindings: dict, schema_db: dict,
                 if best is None or noul > best["noul"]:
                     result["slots"][sid]["best"] = dict(row)
     for sid in result["slots"]:
-        result["slots"][sid]["positives"].sort(
+        info = result["slots"][sid]
+        info["positives"].sort(
             key=lambda row: (-row["noul"], row["table"], row["column"]))
+        if not info["positives"] and info["best"]:
+            # every column of this slot scored below the threshold: the slot still
+            # gets its argmax as the single candidate, flagged as a fallback
+            info["positives"] = [dict(info["best"], fallback=True)]
     result["selected"] = _select_columns(result["slots"], context)
     return result
 
 
 def _select_columns(slots: dict, context: dict) -> dict[int, dict]:
-    """One column per slot; prefer unused, type-compatible, highest-noul candidates."""
+    """One column per slot; prefer unused, type-compatible, highest-noul candidates.
+
+    A slot's candidates are every column that reached the threshold; when none did,
+    the binder already put that slot's argmax in ``positives`` (``fallback``), so a
+    slot with a scored column always resolves to exactly one.
+    """
     selected: dict[int, dict] = {}
     used: set[tuple[str, str]] = set()
     for sid in sorted(slots):
         positives = slots[sid]["positives"]
-        fallback = False
-        if not positives and slots[sid].get("best"):
-            positives = [slots[sid]["best"]]      # nothing passed the threshold
-            fallback = True
         if not positives:
             continue
         ctx = context.get(sid, {})
@@ -465,7 +479,8 @@ def _select_columns(slots: dict, context: dict) -> dict[int, dict]:
 
         pick = sorted(positives, key=rank)[0]
         selected[sid] = {"table": pick["table"], "column": pick["column"],
-                         "noul": pick["noul"], "fallback": fallback}
+                         "noul": pick["noul"],
+                         "fallback": bool(pick.get("fallback", False))}
         used.add((pick["table"], pick["column"]))
     return selected
 

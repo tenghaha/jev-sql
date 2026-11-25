@@ -38,9 +38,10 @@ jev:
 fill:
   noul_threshold: 0.5   # JEV noul >= this keeps the candidate for that slot
   # FROM lists relations only; connections are derived from the db summary
-  # (declared foreign keys, pairwise, no bridging).
+  # (declared foreign keys; a shortest path may add bridge tables).
   join_strategy: synth  # synth = build the join chain | cross = leave a comma FROM
-  default_join: FULL    # kind for a relation the template did not describe (incl. bridges)
+  default_join: INNER   # kind for a relation the template did not describe (incl. bridges);
+                        # INNER keeps the intermediate result small (FULL amplifies it)
   max_bridges: 4        # a path may add at most this many unlisted tables
   join_check: strict    # strict | warn | off - what to do when it cannot connect
   max_relations: 4      # reject templates that list more relations than this

@@ -84,9 +84,16 @@ python -u scripts\build_db_summary.py --config configs\bird_dev.yaml --summarize
 连通图（同一 JSON 的 `graph` 字段）：
 
 ```json
-{"nodes": ["frpm","satscores","schools"], "edge_source": "foreign_key",
- "edges": [{"from":"frpm","to":"schools","pairs":[["CDSCode","CDSCode"]]}, ...],
- "adjacency": {...}, "degree": {...}, "components": [["frpm","satscores","schools"]],
+{"nodes": ["transactions_1k","customers","gasstations","products","yearmonth"],
+ "edge_source": "declared+profiled",
+ "edges": [{"from":"yearmonth","to":"customers","pairs":[["CustomerID","CustomerID"]],
+            "source":"declared"},
+           {"from":"transactions_1k","to":"customers","pairs":[["CustomerID","CustomerID"]],
+            "source":"profiled","rule":"same_name","key":"primary_key",
+            "containment":1.0,"sampled":200}],
+ "edge_stats": {"declared": 1, "profiled": 3},
+ "adjacency": {...}, "degree": {...},
+ "components": [["customers","gasstations","products","transactions_1k","yearmonth"]],
  "isolated": []}
 ```
 
@@ -111,12 +118,17 @@ outputs/        db_summary/*.json（压缩视图）· schema/*.json（全量 sch
   与 `template`（确定性回退）。两者产物 schema 相同，只有 `summary_source` 不同。
   一句话摘要不是推理任务，请求体里带 `"thinking": {"type": "disabled"}`（`llm_thinking`）关掉推理；
   模型仍由 `.env` 决定。`llm_max_tokens=600` 与"空回答 2× 重试"保留作兜底。
-- 连通图只来自**声明的外键**（`edge_source: "foreign_key"`），不做任何启发式补边。
+- 连通图 = **声明的外键 + 从数据探查的边**（`edge_source: "declared+profiled"`）。探查规则见
+  `dbprofile/fkprofile.py`：父列必须是键（单列主键/唯一索引；DDL 没有就用 `COUNT = COUNT(DISTINCT)`
+  证明，并要求表 ≥100 行、列名像键）、子列名要有证据（同名 ≥6 字符 / 后缀 ≥4 字符且父列像键 /
+  `<表名>_id`）、抽样 200 个值里 ≥90% 必须落在父列里；已声明外键的列不再补边。
 
 ## 已知限制（详见 doc）
 
-- **Spider2.0 本地库 20/30 没有声明外键**，图上没有边（412 表里 282 孤立）；这些库的 join 路径
-  需要后续 schema linking 阶段处理，不在本阶段。
+- **schema 图的可信度是后续所有步骤的前提**：只用 DDL 时 Spider2 本地库 20/30 没有边（412 表里
+  282 孤立），BIRD 的 `debit_card_specializing` 只有 1 条边。探查后孤立表降到
+  MINIDEV 0、train 15、Spider2 156；仍有 6 个 Spider2 库完全无边（例如 `stacking` 用的是
+  `(name, version)` 复合键，按单列键规则无法证明）。
 - 行数上限 20 万（大表标记 `rows_capped`）；不含视图。
 - 摘要由模型生成、非确定性：可复现性靠 `outputs/cache/*/llm_summaries.json`；改 prompt 需同步提升
   `_PROMPT_VERSION`，否则会命中旧缓存。1,084 条摘要有 78 条字符串重复（结构相同的小表），区分度偏低。

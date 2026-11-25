@@ -11,6 +11,9 @@ Usage
         --questions BIRD/dev_20240627/dev.json \
         --db-dir BIRD/dev_20240627/dev_databases --limit 10
 
+    # a resumed run appends a second record for every question it retried
+    python scripts/evaluate.py --config ... --records ... --dedupe last|any|none
+
 Config fields used (``configs/*.yaml``):
     questions_path, schema_path, databases_dir  - as for the pipeline
     eval.sqlite_dir   - BIRD database directory (defaults to databases_dir)
@@ -49,6 +52,8 @@ def main() -> int:
     ap.add_argument("--questions", help="override questions_path")
     ap.add_argument("--db-dir", help="override eval.sqlite_dir")
     ap.add_argument("--limit", type=int, default=0, help="evaluate the first N records")
+    ap.add_argument("--dedupe", choices=("last", "any", "none"), default="last",
+                    help="one record per question (a resumed run appends retries)")
     ap.add_argument("--exec-seconds", type=float,
                     help="per-statement execution budget (overrides eval.exec_seconds)")
     ap.add_argument("--report", help="override eval.report_file")
@@ -77,7 +82,8 @@ def main() -> int:
         if done == 1 or done % 25 == 0 or done == total:
             print(f"[eval] {done}/{total} qid={qid} ex={ex}", flush=True)
 
-    result = evaluate(records, questions, cfg, limit=args.limit, progress=progress)
+    result = evaluate(records, questions, cfg, limit=args.limit, progress=progress,
+                      dedupe=args.dedupe)
     report = render_report(result, dataset=f"{cfg.get('dataset')}/{cfg.get('split')}",
                            records_path=args.records)
 

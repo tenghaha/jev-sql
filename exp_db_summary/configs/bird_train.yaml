@@ -13,6 +13,16 @@ cache_dir: outputs/cache/bird
 # Full-schema sampling: one bounded SELECT * per table
 schema_sample_rows: 200
 
+# Join-edge discovery from the data (dbprofile/fkprofile.py).  Declared FKs are
+# kept; these knobs only add the edges the DDL never declared.
+profile_fks: true
+fk_sample: 200              # distinct child values sampled per candidate pair
+fk_min_containment: 0.9     # share of them that must exist in the parent column
+fk_min_name: 6              # equal column names must be at least this long
+fk_min_suffix: 4            # ... or share a suffix this long (setCode -> code)
+fk_data_keys: true          # no PK/index in the DDL? prove uniqueness from the data
+fk_budget_seconds: 180      # wall clock per database
+
 # Compression knobs
 summary_max_chars: 160
 summary_max_words: 18

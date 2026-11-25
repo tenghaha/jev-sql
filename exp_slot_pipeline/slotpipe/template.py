@@ -161,6 +161,10 @@ def generate_templates(cards: list[dict], question: str, evidence: str | None,
         else:
             bundles.append({"kind": kind, "index": len(bundles) + 1,
                             "error": last_error, "prompt": prompt})
+    # one index per position: the validator cannot number what it does not know,
+    # so every successful bundle used to carry index 1 and ``best`` was ambiguous
+    for position, bundle in enumerate(bundles, start=1):
+        bundle["index"] = position
     return {"templates": bundles, "prompts": prompts}
 
 

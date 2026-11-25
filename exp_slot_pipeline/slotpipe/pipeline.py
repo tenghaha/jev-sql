@@ -12,7 +12,7 @@ from .joinsynth import attach_joins
 from .render import RenderError, to_sql
 from .template import generate_templates
 
-__all__ = ["load_db_summary", "load_schema", "run_question"]
+__all__ = ["load_db_summary", "load_schema", "run_question", "resolve_best"]
 
 
 def load_db_summary(path: str) -> dict[str, dict]:
@@ -63,7 +63,27 @@ def run_question(record: dict, summaries: dict, schemas: dict, cfg: dict,
 def _fill_one(bundle: dict, cards: list[dict], schema: dict, summary: dict,
               db_id: str, question: str, evidence: str, cfg: dict,
               started: float) -> dict:
+    """Fill one template bundle; a malformed bundle must not lose the question.
+
+    The template comes from a model, so the compiler can meet shapes the contract
+    never described (a one-armed ``AND``, a CTE written as an object, ...).  Those
+    used to escape as an exception and abort the *whole* question - including the
+    other candidate, which may have been fine.  Now they are recorded as one
+    failed candidate.
+    """
     out = {"index": bundle["index"], "kind": bundle.get("kind")}
+    try:
+        return _fill_bundle(out, bundle, cards, schema, summary, db_id, question,
+                            evidence, cfg, started)
+    except Exception as exc:  # noqa: BLE001 - a bad bundle is data, not a crash
+        out.update(sql=None, status="compile_failed",
+                   error=f"{type(exc).__name__}: {exc}"[:300])
+        return out
+
+
+def _fill_bundle(out: dict, bundle: dict, cards: list[dict], schema: dict,
+                 summary: dict, db_id: str, question: str, evidence: str,
+                 cfg: dict, started: float) -> dict:
     if "error" in bundle:
         out.update(status="template_failed", error=bundle["error"], sql=None)
         return out
@@ -87,7 +107,7 @@ def _fill_one(bundle: dict, cards: list[dict], schema: dict, summary: dict,
 
     # the template lists relations only: derive the connections from the database
     strategy = str((cfg.get("fill") or {}).get("join_strategy", "synth")).lower()
-    default_kind = str((cfg.get("fill") or {}).get("default_join", "FULL")).upper()
+    default_kind = str((cfg.get("fill") or {}).get("default_join", "INNER")).upper()
     max_bridges = int((cfg.get("fill") or {}).get("max_bridges", 4))
     attach = {"ok": True, "problems": [], "plans": [], "template": template,
               "dropped": [], "bridges": []}
@@ -169,11 +189,35 @@ def _execute(sql: str, cfg: dict, db_id: str) -> dict:
             "seconds": round(time.perf_counter() - started, 2)}
 
 
-def _best_index(candidates: list[dict]) -> int | None:
+def _best_candidate(candidates: list[dict]) -> dict | None:
     """Prefer a runnable candidate with at least one row, else any runnable one."""
     for want_rows in (True, False):
         for cand in candidates:
             exec_ = cand.get("exec") or {}
             if exec_.get("ok") and (not want_rows or (exec_.get("rows") or 0) > 0):
-                return cand["index"]
+                return cand
     return None
+
+
+def _best_index(candidates: list[dict]) -> int | None:
+    cand = _best_candidate(candidates)
+    return None if cand is None else cand["index"]
+
+
+def resolve_best(candidates: list[dict], best) -> dict | None:
+    """The candidate a record points at, tolerating records written before the
+    candidate indices were renumbered.
+
+    A record written by an old run gives every successful candidate ``index: 1``,
+    so ``best`` can match two candidates (or a candidate that produced no SQL while
+    the other one ran).  In those cases fall back to the runnable-first rule.
+    """
+    candidates = candidates or []
+    matches = [c for c in candidates if c.get("index") == best]
+    chosen = matches[0] if len(matches) == 1 else None
+    if chosen is not None and (chosen.get("exec") or {}).get("ok"):
+        return chosen
+    fallback = _best_candidate(candidates)
+    if fallback is not None:
+        return fallback
+    return chosen if chosen is not None else (matches[0] if matches else None)

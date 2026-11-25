@@ -23,6 +23,9 @@ python scripts\evaluate.py --config configs\step1_bird_dev.yaml `
 | `eval.max_rows` | 每条语句最多取多少行（默认 10000，超出记 `truncated`） |
 | `eval.report_file` / `eval.details_file` | 产物路径（相对实验目录） |
 
+`--dedupe last|any|none`（默认 `last`）：重跑会给同一题再追加一行记录，`last` 取该题最新一次尝试，
+`any` 取"成功过"的那次，`none` 按行统计。
+
 ## 1. Schema Linking
 
 **两侧用同一套抽取**：把 SQL 解析成 AST（`flatten=False`，保留 JOIN），收集所有 `Table` 与
@@ -78,27 +81,31 @@ python scripts\evaluate.py --config configs\step1_bird_dev.yaml `
 报告结构：总指标表 → 分库表 → 错因频次表 → 最多 20 个 EX=0 案例（问题、gold/pred 的表与列差异、
 预测执行状态、两段 SQL 原文）。
 
-## 4. 实跑（BIRD MINIDEV 全量 511 条记录）
+## 4. 实跑（BIRD MINIDEV 全量：511 条记录 / 500 道唯一题）
 
 ```powershell
 python scripts\evaluate.py --config configs\step1_bird_dev.yaml \
     --records outputs\runs\step1_bird_minidev\step1_records.jsonl --exec-seconds 6
 ```
 
-| 指标 | 值 |
-|---|---:|
-| EX | **0.1800** |
-| column SRR（严格召回） | 0.3679 |
-| column precision / recall / F1 | 0.6235 / 0.6305 / 0.6115 |
-| table precision / recall / F1 | 0.7567 / 0.7147 / 0.7156 |
+| 指标 | 修复口径前（按行、best 取第一个候选） | 修复后（按题去重 + `resolve_best`） |
+|---|---:|---:|
+| EX | 0.1800 | **0.2020** |
+| column SRR（严格召回） | 0.3679 | **0.3940** |
+| column precision / recall / F1 | 0.6235 / 0.6305 / 0.6115 | **0.6712 / 0.6763 / 0.6578** |
+| table precision / recall / F1 | 0.7567 / 0.7147 / 0.7156 | **0.8105 / 0.7628 / 0.7653** |
 
-分库（EX）：`student_club` 0.44 · `superhero` 0.35 · `european_football_2` 0.19 · `california_schools` 0.17
-· `formula_1` 0.17 · `codebase_community` 0.16 · `card_games` 0.13 · `thrombosis_prediction` 0.12
-· `toxicology` 0.075 · `debit_card_specializing` 0.031 · `financial` 0.000。
+两列的差别只来自记录口径（11 题重复计分 + 候选 index 撞车），SQL 生成逻辑没有变；细节见
+[docs/03-failures.md](03-failures.md) §4.1。当前脚本的默认口径就是右列，产物在
+`outputs/reports/eval_minidev_full.{md,json}`。
 
-错因（419 个 EX=0）：`select_column_missing` 245 · `table_missing` 214 · `join_key_missing` 214 ·
-`filter_column_missing` 209 · `filter_count_diff` 191 · `filter_column_extra` 189 · `aggregate_diff` 158 ·
-`pred_sql_error` 139 · `no_predicted_sql` 80。
+分库（EX，修复口径后）：`student_club` 0.48 · `superhero` 0.35 · `european_football_2` 0.24
+· `california_schools` 0.23 · `codebase_community` 0.20 · `formula_1` 0.18 · `thrombosis_prediction` 0.14
+· `card_games` 0.13 · `toxicology` 0.10 · `debit_card_specializing` 0.033 · `financial` 0.000。
+
+错因（399 个 EX=0）：`select_column_missing` 224 · `join_key_missing` 191 · `filter_column_extra` 189 ·
+`table_missing` 188 · `filter_column_missing` 185 · `select_column_extra` 182 · `filter_count_diff` 175 ·
+`aggregate_diff` 144 · `pred_sql_error` 104 · `no_predicted_sql` 51。
 
 > 这批记录产生于"连接合成"连续几次改动之前（部分 SQL 还是 22 条 FK 谓词 AND 的旧合成结果），
 > 因此上表是**该快照**的基线；改动后应重跑 pipeline 再评测。
@@ -112,3 +119,6 @@ python scripts\evaluate.py --config configs\step1_bird_dev.yaml \
 4. **列名忽略**：符合要求（列名文本差异不计），但也意味着 `SELECT a` 与 `SELECT a AS b` 视为相同。
 5. **记录版本**：`records` 必须与当前 SQL 生成逻辑对应；SQL 生成逻辑改动后应重跑再评测。
 6. gold SQL 解析失败（`status=gold_parse_error`）的题会被跳过并在 `skipped` 里计数。
+7. **记录口径**：`records` 里 11 道题被记录了两次、每个成功候选的 `index` 都是 1（旧版本），现在
+   `evaluate` 默认按题去重并走 `pipeline.resolve_best` 解析候选，所以拿旧记录重跑也能得到正确口径
+   （EX 0.1800 → 0.2020）。旧的"按行 + 取第一个候选"结果只能当历史基线参考。

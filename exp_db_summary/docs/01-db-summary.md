@@ -108,23 +108,82 @@ Rules:
 Return only the sentence.
 ```
 
-## 4. 连通图
+## 4. 连通图（声明外键 + 数据探查）
 
 - **节点**：该库所有表。
-- **边**：外键（child → parent），带 `pairs: [[from_col, to_col], ...]` 与 `on_delete/on_update`；
-  `edge_source` 固定为 `foreign_key`，标明"只用了声明的外键"，没有任何启发式推断。
+- **边**：`{"from", "to", "pairs": [[from_col, to_col]], "source": ...}`，`source` 有两种：
+  - `declared`：来自 `PRAGMA foreign_key_list`（DDL 声明的外键，带 `on_delete/on_update`）；
+  - `profiled`：DDL 没声明、但**数据证明存在**的连接，见 §4.1。
 - **无向视图**：`adjacency`、`degree`、`components`（并查集，按大小降序）、`isolated`。
 
 ```json
-{"nodes": ["frpm", "satscores", "schools"],
- "edge_source": "foreign_key",
- "edges": [{"from": "frpm", "to": "schools", "pairs": [["CDSCode", "CDSCode"]]},
-           {"from": "satscores", "to": "schools", "pairs": [["cds", "CDSCode"]]}],
- "adjacency": {"frpm": ["schools"], "satscores": ["schools"], "schools": ["frpm", "satscores"]},
- "degree": {"frpm": 1, "satscores": 1, "schools": 2},
- "components": [["frpm", "satscores", "schools"]],
+{"nodes": ["transactions_1k", "customers", "gasstations", "products", "yearmonth"],
+ "edge_source": "declared+profiled",
+ "edges": [{"from": "yearmonth", "to": "customers", "pairs": [["CustomerID", "CustomerID"]],
+            "source": "declared"},
+           {"from": "transactions_1k", "to": "customers", "pairs": [["CustomerID", "CustomerID"]],
+            "source": "profiled", "rule": "same_name", "key": "primary_key",
+            "containment": 1.0, "sampled": 200}],
+ "edge_stats": {"declared": 1, "profiled": 3},
+ "adjacency": {"transactions_1k": ["customers", "gasstations", "products"], "...": []},
+ "components": [["customers", "gasstations", "products", "transactions_1k", "yearmonth"]],
  "isolated": []}
 ```
+
+### 4.1 为什么还要"探查"外键
+
+只用 DDL 声明会得到一张**假稀疏**的图：`debit_card_specializing` 只声明了
+`yearmonth → customers`，于是 `transactions_1k` / `gasstations` / `products` 全成了孤立点；
+Spider2 的 SQLite 转储甚至**一条主键、一条唯一索引都没有**，30 个库里有 20 多个整库无声明外键。
+下游的连接规划会因此把 gold 需要的表当噪声丢掉（见 `exp_slot_pipeline/docs/03-failures.md` §3.3.2：
+被丢的表 77% 是 gold 真正用到的）。
+
+`dbprofile/fkprofile.py` 用纯 SQL 从数据里补边，四条证据同时成立才接受：
+
+| 步骤 | 规则 |
+|---|---|
+| ① 父列必须是键 | 单列主键 / 单列唯一索引；DDL 都没有时，用 `COUNT(col) = COUNT(DISTINCT col)` 证明唯一（大表取样 2 万行），并要求表不少于 `fk_min_key_rows`(100) 行、列名像键（`id/code/key/ref/uuid/...`） |
+| ② 子列不能是"自己表的键" | 单列主键、或名字就是本表的代理键（`EmailAddress.EmailAddressID`）都不当成外键；已声明外键的列不再补第二条（否则 `BusinessEntityID` 会被同时指到 `Employee`/`Store`/`Person`） |
+| ③ 名字要有证据 | `same_name`（规范化后相等且 ≥ `fk_min_name`=6 字符）、`suffix`（一方是另一方的后缀且短名 ≥ 4 字符**且父列像键**，`setCode→code`、`delivery_order_id→order_id`）、`table_name`（子列 = 父表名 + `id/key/code/no`，支持复数/`ies→y`，`country_id → Country`） |
+| ④ 取值要有证据 | 抽样子列 200 个非空不同值，≥ `fk_min_containment`(0.9) 必须出现在父列里（`fk_sample` / `fk_min_containment` 可调） |
+
+每个探查边都带 `rule` / `key`(primary_key·unique_index·data_unique) / `containment` / `sampled`，
+可逐条审计；每个库还写了 `fk_profile` 统计（候选数、实检数、接受数、是否因预算中止、耗时）。
+
+配置（四个数据集配置文件里都有）：
+
+```yaml
+profile_fks: true           # 关掉就回到"只用声明外键"
+fk_sample: 200
+fk_min_containment: 0.9
+fk_min_name: 6
+fk_min_suffix: 4
+fk_data_keys: true          # DDL 没键时用数据证明唯一
+fk_min_key_rows: 100        # 数据键的最小表行数
+fk_budget_seconds: 180      # 每个库的探查预算
+```
+
+### 4.2 实测：修正了哪些"假孤立表"
+
+对四个产物重算"只算声明边"与"声明+探查"两种口径：
+
+| 数据集 | 表 | 声明边 | 探查边 | 孤立表（前 → 后） | 连通分量（前 → 后） |
+|---|---:|---:|---:|---:|---:|
+| BIRD MINIDEV | 75 | 103 | 5 | **3 → 0** | 15 → 11 |
+| BIRD dev | 75 | 103 | 5 | **3 → 0** | 15 → 11 |
+| BIRD train | 522 | 552 | 35 | **26 → 15** | 95 → 85 |
+| Spider2.0 lite-local | 412 | 171 | 137 | **282 → 156** | 298 → 191 |
+
+被"解锁"的表举例：`debit_card_specializing` 的 `transactions_1k`/`gasstations`/`products`；
+`card_games` 的 `sets ↔ cards` 分量合并；train 里的 `cites`、`status`、`essays`、`HOF`、
+`TransactionHistoryArchive`、`Solution`/`Repo`；Spider2 的 `IPL`（8 张表全连上）、`WWE`、`f1`（29 张表）、
+`delivery_center`、`education_business`、`imdb_movies` 等。
+
+审计（BIRD MINIDEV）：5 条探查边里 4 条被 gold 查询直接用到（`cards.setCode→sets.code` 9 题、
+`transactions_1k.GasStationID→gasstations` 9 题、`CustomerID` 4 题、`ProductID` 2 题）；
+train 的 35 条里 17 条连接的两张表在同一条 gold 查询里出现过（其余是 gold 没涉及的表）。
+Spider2 的 137 条几乎全是星型模型的标准连接（`order_items.order_id → orders`、
+`batting.player_id → player`、`boarding_passes.flight_id → flights`）。
 
 ## 5. 全量 schema（与摘要同时产出）
 
@@ -171,12 +230,12 @@ Return only the sentence.
 
 摘要（`outputs/db_summary/`）：
 
-| 产物 | 库 | 表 | 外键边 | 孤立表 | 无边的库 | 摘要均长 |
+| 产物 | 库 | 表 | 边（声明+探查） | 孤立表 | 无边的库 | 摘要均长 |
 |---|---:|---:|---:|---:|---:|---:|
-| `bird_dev.json` | 11 | 75 | 104 | 3 | 0 | 69.2 字符 |
-| `bird_minidev.json` | 11 | 75 | 104 | 3 | 0 | 69.1 字符 |
-| `bird_train.json` | 69 | 522 | 552 | 26 | 3 | 75.2 字符 |
-| `spider2_lite_local.json` | 30 | 412 | 171 | 282 | 20 | 66.4 字符 |
+| `bird_dev.json` | 11 | 75 | 103 + 5 = 108 | 0 | 0 | 90.4 字符 |
+| `bird_minidev.json` | 11 | 75 | 103 + 5 = 108 | 0 | 0 | 90.4 字符 |
+| `bird_train.json` | 69 | 522 | 552 + 35 = 587 | 15 | 0 | 94.3 字符 |
+| `spider2_lite_local.json` | 30 | 412 | 171 + 137 = 308 | 156 | 6 | 92.5 字符 |
 
 全量 schema（`outputs/schema/`，同样的库范围）：
 
@@ -237,6 +296,11 @@ python -u scripts/build_db_summary.py --config configs\bird_dev.yaml --summarize
 | `llm_thinking` | `enabled` / `disabled`；`disabled` 时请求体带 `"thinking": {"type": "disabled"}` |
 | `llm_concurrency` | 每库并发调用数（默认 6，本次用 12） |
 | `sample_rows` / `sample_values` | 采样行数 / 卡片保留的取值个数 |
+| `profile_fks` | 是否从数据里探查外键（默认 `true`；关掉只保留声明外键） |
+| `fk_sample` / `fk_min_containment` | 子列取样值数（200）/ 必须落在父列里的比例（0.9） |
+| `fk_min_name` / `fk_min_suffix` | 同名最短长度（6）/ 后缀最短长度（4） |
+| `fk_data_keys` / `fk_min_key_rows` | DDL 没有键时用数据证明唯一（`true`）/ 数据键的最小表行数（100） |
+| `fk_budget_seconds` | 单个库的探查预算（默认 180 s，超时记 `fk_profile.aborted`） |
 | `llm_max_tables` | 未缓存 LLM 调用的单次上限（0 = 不限） |
 
 ## 8. 已知限制（都是实测结论，不是猜测）

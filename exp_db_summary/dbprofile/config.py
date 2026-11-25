@@ -45,6 +45,15 @@ def load_config(path: str) -> dict:
     cfg.setdefault("llm_max_tokens", 600)
     cfg.setdefault("llm_concurrency", 6)
     cfg.setdefault("llm_model", os.environ.get("OPENAI_API_MODEL", ""))
+    # join-edge discovery from the data itself (see dbprofile/fkprofile.py)
+    cfg.setdefault("profile_fks", True)
+    cfg.setdefault("fk_sample", 200)
+    cfg.setdefault("fk_min_containment", 0.9)
+    cfg.setdefault("fk_min_name", 6)
+    cfg.setdefault("fk_min_suffix", 4)
+    cfg.setdefault("fk_min_sampled", 3)
+    cfg.setdefault("fk_data_keys", True)
+    cfg.setdefault("fk_budget_seconds", 180)
     if cfg["summarizer"] not in ("template", "llm"):
         raise SystemExit("summarizer must be 'template' or 'llm'")
     return cfg

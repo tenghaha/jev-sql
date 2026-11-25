@@ -179,14 +179,19 @@ JEV 每条问题回一个 `noul` 概率：
  "usage": {"input_tokens": 5120, "output_tokens": 1450}}
 ```
 
-`noul ≥ threshold` 的**全部**进入该槽 `positives`（记录里保留 `table/column/dtype/noul`）；
-同时记录每个槽的 `best`（最高分，即使没过阈值）。
+**候选集（表槽和列槽同一套规则）**：`noul ≥ threshold` 的**全部**候选进入该槽 `positives`
+（表槽保留 `table/noul`，列槽保留 `table/column/dtype/noul`）；如果一个都没过阈值，就把该槽 `best`
+（argmax）作为**唯一**候选放进 `positives` 并打 `fallback: true`——所以只要这个槽被评过分，它的
+候选集就不为空。阈值只决定"保留多少备选"（多选候选集），**不决定槽是否存在**。
 
 ### 3.5 每槽取一个
 
 `_select_tables` / `_select_columns` 按 `(类型是否匹配, 是否已被其它槽占用, -noul)` 排序取第一。
 类型匹配只在"聚合要数值 / 算术操作数要数值"时生效（`SUM/AVG/TOTAL/MEDIAN/...` 或 `/ * + -` 的操作数）。
-若某槽没有任何阳性候选，取该槽 `best` 兜底并把 `fallback: true` 写进记录（不静默失败）。
+表槽只按 `(是否已被其它槽占用, -noul)` 取第一。
+
+表槽**不再跨槽借用候选**：早前空表槽会被"另一个槽的首个正例"顶替，于是两个槽绑到同一张表；
+现在空槽用它**自己**的 argmax 兜底（`qid 1169` 就是这样从 `join_invalid` 变成可执行 SQL 的）。
 
 ### 3.6 绑定、别名与作用域
 
@@ -204,9 +209,16 @@ JEV 每条问题回一个 `noul` 概率：
 
 ### 3.8 编译前的连接规划：schema 图上的连通性搜索
 
-模板只列出关系（§2 规则 7），连接由 `exp_db_summary` 的声明外键**确定性推导**，不经过任何模型。
-库里的外键被当成**无向图**：节点 = 表，边 = 外键列对（`{"from":"satscores","to":"schools",
-"pairs":[["cds","CDSCode"]]}`）。
+模板只列出关系（§2 规则 7），连接由 `exp_db_summary` 的 schema 图**确定性推导**，不经过任何模型。
+图是**无向图**：节点 = 表，边 = 列对（`{"from":"satscores","to":"schools",
+"pairs":[["cds","CDSCode"]],"source":"declared"}`）。
+
+边的来源有两种：`declared`（DDL 用 `PRAGMA foreign_key_list` 声明的外键）和 `profiled`
+（`exp_db_summary` 用 SQL 从数据里探查出来的：父列必须是单列主键/唯一索引或数据证明唯一，
+列名要有同名/后缀/`<表>_id` 证据，取值抽样后 ≥90% 落在父列里）。这一步很关键——BIRD 有几个库
+几乎不声明外键（`debit_card_specializing` 只有 1 条，Spider2 的库干脆没有主键），只用声明边会把
+`transactions_1k` 这类 gold 真正需要的表当成孤立点丢掉；探查后 MINIDEV 的孤立表 3 → 0、
+连通分量 15 → 11。细节见 `exp_db_summary/docs/01-db-summary.md` §4。
 
 **① `resolve_joins(tables, kinds, db, default_kind)` → 计划**（[`slotpipe/joincheck.py`](exp_slot_pipeline/slotpipe/joincheck.py)）
 
@@ -216,12 +228,12 @@ JEV 每条问题回一个 `noul` 概率：
 | 丢弃 | 落在其它分量的关系**从 FROM 里删掉**（记 `dropped`），不再判整条候选失败 |
 | 桥接 | 允许路径经过模板没列出的表：它们成为 `bridges`，被加入 FROM；最短路径优先，`max_bridges` 上限 |
 | 顺序 | 以第一个关系为 base，按模板顺序逐个"接入"，每个关系沿最短路径接到已放置集合 |
-| 连接种类 | 模板给了 `join` 就用它；**模板没给（含桥接表）用 `default_kind`，默认 `FULL`**（"全外连接"是最不丢行的选择） |
+| 连接种类 | 模板给了 `join` 就用它；**模板没给（含桥接表）用 `default_kind`，默认 `INNER`**（`FULL` 会把两侧不匹配的行全留下，中间结果暴涨，见 §7 第 2 条） |
 | 键 | 每条树边用对应外键的列对（复合键 AND） |
 
 ```json
 {"ok": true, "base": "frpm", "bridges": ["schools"], "dropped": [],
- "plan": [{"left_table": "frpm",  "right_table": "schools",  "kind": "FULL",
+ "plan": [{"left_table": "frpm",  "right_table": "schools",  "kind": "INNER",
            "pairs": [["CDSCode", "CDSCode"]]},
           {"left_table": "schools","right_table": "satscores","kind": "INNER",
            "pairs": [["cds", "CDSCode"]]}]}
@@ -232,7 +244,7 @@ JEV 每条问题回一个 `noul` 概率：
 （`t1..tn`）。最终 FROM 一定是一棵连通树：
 
 ```sql
-FROM ("frpm" AS "t1" FULL JOIN "schools" AS "t3" ON ("t1"."CDSCode" = "t3"."CDSCode"))
+FROM ("frpm" AS "t1" INNER JOIN "schools" AS "t3" ON ("t1"."CDSCode" = "t3"."CDSCode"))
      INNER JOIN "satscores" AS "t2" ON ("t3"."CDSCode" = "t2"."cds")
 ```
 
@@ -245,15 +257,15 @@ FROM ("frpm" AS "t1" FULL JOIN "schools" AS "t3" ON ("t1"."CDSCode" = "t3"."CDSC
 |---|---|
 | `join_strategy: synth`（默认） | 按上面的图算法合成 FROM 子树；`join_check: strict` 只在"桥接数超限"等真问题上判 `join_invalid` |
 | `join_strategy: cross` | 不合成，直接渲染逗号 FROM（笛卡尔积），仅供对照；仍有 `exec_seconds` 预算兜底 |
-| `default_join` | 模板未描述的关系（含桥接表）使用的连接种类，默认 `FULL` |
+| `default_join` | 模板未描述的关系（含桥接表）使用的连接种类，默认 `INNER`（改配置即可换回 `FULL`） |
 
 **实测**（SQLite 3.41 支持 `FULL JOIN`）：
 
 | 场景 | 结果 |
 |---|---|
-| `frpm` + `satscores`（二者相隔一跳） | 桥接 `schools`；`frpm FULL JOIN schools INNER JOIN satscores` 可执行（0.14 s） |
+| `frpm` + `satscores`（二者相隔一跳） | 桥接 `schools`；`frpm INNER JOIN schools INNER JOIN satscores` 可执行（0.14 s） |
 | MINIDEV `qid 1476`（`transactions_1k` + `yearmonth`） | `transactions_1k` 无任何声明外键 → **被丢弃**，列槽 `transactions_1k.Amount` 重选为 `yearmonth.Consumption`，SQL 可执行（0.14 s） |
-| MINIDEV `qid 1472` | 模板未给种类 → `yearmonth FULL JOIN customers ON CustomerID`，0.37 s（改造前同一题 708 s） |
+| MINIDEV `qid 1472` | 模板未给种类 → `yearmonth INNER JOIN customers ON CustomerID`，0.37 s（改造前同一题 708 s） |
 
 ## 4. 校验（模板必须与 schema 无关）
 
@@ -292,7 +304,7 @@ python scripts\run_step1.py --config configs\step1_bird_dev.yaml --limit 24 --of
 | `jev.model` / `timeout` / `retries` | `typesafe-ai/jev`；45 s；2 次（端点 `JEV_API_BASE`、密钥 `AI_GATEWAY_API_KEY`） |
 | `fill.noul_threshold` / `max_rows` | 0.5（阳性阈值）/ 1000（执行校验最多读 1000 行） |
 | `fill.join_strategy` / `join_check` | `synth`（图算法合成 FROM 子树）/ `strict`（真连不上才判 `join_invalid`） |
-| `fill.default_join` / `max_bridges` | 模板未描述的关系用 `FULL`；路径最多引入 4 张桥接表 |
+| `fill.default_join` / `max_bridges` | 模板未描述的关系用 `INNER`（默认）；路径最多引入 4 张桥接表 |
 | `fill.max_relations` / `exec_seconds` | 单个 FROM 最多 4 个关系 / 执行校验 20 s 墙钟预算 |
 
 ## 6. 实跑（图算法合成 FROM 之后）
@@ -305,7 +317,7 @@ python scripts\run_step1.py --config configs\step1_bird_dev.yaml --limit 24 --of
 | 编译成功 | **20 / 20**（`join_invalid` 为 0） |
 | 能执行 | **16 / 20** |
 | 返回 ≥ 1 行 | 14 / 20；按 best 计 **8 / 10** |
-| 连接种类分布 | `FULL` 21 条边（模板几乎不给 `join`，按规则落到 `default_join`） |
+| 连接种类分布 | `FULL` 21 条边（**当次**默认是 `FULL`；模板几乎不给 `join`，按规则落到 `default_join`。现在默认已改为 `INNER`） |
 | 桥接 | 2 次（都引入 `schools`） |
 | 丢弃 | 0 |
 | 执行耗时 | 中位 **0.02 s** |
@@ -319,9 +331,9 @@ python scripts\run_step1.py --config configs\step1_bird_dev.yaml --limit 24 --of
 
 | 场景 | 结果 |
 |---|---|
-| `qid 1472`（`yearmonth` + `customers`，模板未给种类） | `yearmonth FULL JOIN customers ON CustomerID`，0.37 s（改造前同一题 **708 s**） |
+| `qid 1472`（`yearmonth` + `customers`，模板未给种类） | `yearmonth INNER JOIN customers ON CustomerID`（当时默认 `FULL`，等价耗时），0.37 s（改造前同一题 **708 s**） |
 | `qid 1476`（`transactions_1k` + `yearmonth`） | `transactions_1k` 无任何声明外键 → **丢弃**，列槽 `transactions_1k.Amount` 重选为 `yearmonth.Consumption`，0.14 s |
-| `frpm` + `satscores`（相隔一跳，人工构造） | 桥接 `schools`：`(frpm FULL JOIN schools) INNER JOIN satscores`，0.14 s |
+| `frpm` + `satscores`（相隔一跳，人工构造） | 桥接 `schools`：`(frpm INNER JOIN schools) INNER JOIN satscores`，0.14 s |
 
 ### 6.3 两种算法的对比（dev 前 10 题）
 
@@ -330,9 +342,9 @@ python scripts\run_step1.py --config configs\step1_bird_dev.yaml --limit 24 --of
 | 编译成功 | 19 / 20 | **20 / 20** |
 | 能执行 | 18 / 19 | 16 / 20 |
 | 返回 ≥1 行 | 17 / 19 | 14 / 20 |
-| 连接种类 | 模板给什么就是什么，缺省 `INNER` | 缺省 `FULL`（**行数变多**，BIRD gold 基本都是 INNER） |
+| 连接种类 | 模板给什么就是什么，缺省 `INNER` | 缺省 `FULL`（当次测量；**行数变多**，BIRD gold 基本都是 INNER，现已改回 `INNER`） |
 
-> `default_join` 改成 `INNER` 就回到旧的行数语义，其余图算法行为不变。
+> `default_join` 现在就是 `INNER`：回到旧的行数语义，其余图算法行为不变。
 
 加 evidence 后 measure 的绑定直接对上定义式：`qid 0` 的两个候选都产出
 `MAX("Free Meal Count (K-12)" / "Enrollment (K-12)")`，join 键由 §3.8 的图算法取
@@ -350,12 +362,12 @@ python scripts\run_step1.py --config configs\step1_bird_dev.yaml --limit 24 --of
     "columns": {"selected": {"1": {"table": "frpm", "column": "Free Meal Count (K-12)", "noul": 0.94},
                              "5": {"table": "schools", "column": "County", "noul": 0.32, "fallback": true}},
                 "rebound": []},
-    "join_plan": {"strategy": "synth", "default_kind": "FULL", "ok": true,
+    "join_plan": {"strategy": "synth", "default_kind": "INNER", "ok": true,
                   "dropped_tables": [], "bridges": [],
                   "plans": [{"path": "stmts[0].body", "base": "frpm",
                              "tables": ["frpm", "schools"],
                              "edges": [{"left_table": "frpm", "right_table": "schools",
-                                        "kind": "FULL", "pairs": [["CDSCode", "CDSCode"]]}],
+                                        "kind": "INNER", "pairs": [["CDSCode", "CDSCode"]]}],
                              "dropped_duplicates": []}]},
     "sql": "SELECT MAX(...) ...;",
     "exec": {"ok": true, "rows": 1, "truncated": false, "seconds": 0.02}}]}
@@ -365,11 +377,10 @@ python scripts\run_step1.py --config configs\step1_bird_dev.yaml --limit 24 --of
 
 1. **列绑定仍是主要错误源**：`qid 11`（"total enrollment over 500"）被填成
    `Charter + Magnet > 500`——两个 MEASURE 槽都在算术表达式里，阳性候选里 `Magnet` 分数更高就被选中。
-2. **`default_join: FULL` 会改变行集**：模板几乎不给 `join`，于是 dev 抽样的 21 条边全是 `FULL`；
-   返回行数从旧算法的 17/19 掉到 14/20（`FULL` 保留两侧不匹配行）。要恢复 BIRD 常见的 INNER 语义，
-   把 `fill.default_join` 设成 `INNER`（一行配置，图算法不变）。
-3. **桥接表按"模板未描述"处理**，因此也用 `default_join`（默认 FULL）；如果希望桥接只做纯等值连接，
-   同样用 `default_join: INNER`。
+2. **`default_join` 已改为 `INNER`**：早前默认 `FULL` 时，模板几乎不给 `join`，dev 抽样的 21 条边
+   全是 `FULL`，返回行数从旧算法的 17/19 掉到 14/20，MINIDEV 上还出现 32 个候选超过 20 s 执行预算
+   （`FULL` 保留两侧不匹配行，中间结果暴涨）。现在默认 `INNER`，需要外连接时由模板在关系上写 `"join"`。
+3. **桥接表按"模板未描述"处理**，因此也用 `default_join`（现在 `INNER`）。
 4. **被丢弃的表会削弱语义**：无声明外键的表（Spider2 本地 20/30 个库、`transactions_1k` 这类）
    会被移出 FROM，绑定到它的列槽改从其它阳性候选重选（`rebound`）；重选不到则该候选
    `unresolved_slots`。
@@ -379,6 +390,13 @@ python scripts\run_step1.py --config configs\step1_bird_dev.yaml --limit 24 --of
    dev 抽样里 2 个候选因此执行失败；这是模板形状问题，不是连接或反解析的问题。
 7. **执行预算会中断病态语句**：`exec_seconds`（默认 20 s）触发时记 `exec.aborted`，dev 抽样 1 例。
 8. **已修的两个反解析 bug**：① 同一 FROM 内重复别名；② 链式 join 缺括号。
+9. **已修的三个记录层缺陷**（详见 `docs/03-failures.md` §4）：
+   ① `_fill_one` 没有异常边界，一个畸形模板（单臂 `AND`、`Case` 缺 `then`、`with` 写成对象、
+   `offset` 不包 `expr`、Slot 套 Slot）会让**整道题**抛异常、两个候选一起丢；现在编译期异常记成
+   该候选 `status="compile_failed"` + `error`，另一个候选照常记录；
+   ② 每个成功候选的 `index` 都是 `1`（校验器不知道自己在第几个），`best` 因此永远解析到第一个候选；
+   现在 `generate_templates` 末尾按位置重编号，读取端用 `pipeline.resolve_best` 兼容旧记录；
+   ③ 重跑会把同一题再追加一行（`--resume` 只跳过已成功的题），评测端默认按题去重（`--dedupe last`）。
 
 ## 8. 与下一步的关系
 

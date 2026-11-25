@@ -53,7 +53,7 @@ def _bridge_node(table: str) -> dict:
 
 
 def attach_joins(template: dict, table_bindings: dict, db: dict,
-                 default_kind: str = "FULL", max_bridges: int = 4) -> dict:
+                 default_kind: str = "INNER", max_bridges: int = 4) -> dict:
     """Rewrite every multi-relation FROM in ``template`` into a join chain.
 
     Returns ``{"ok", "problems", "plans", "template", "dropped", "bridges"}``; the

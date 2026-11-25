@@ -105,7 +105,7 @@ def _pick_constraint(constraints: list[list[tuple[str, str]]],
 
 
 def resolve_joins(tables: list[str], kinds: list[str | None], db: dict,
-                  default_kind: str = "FULL", max_bridges: int = 4) -> dict:
+                  default_kind: str = "INNER", max_bridges: int = 4) -> dict:
     """Plan the FROM of one query block.
 
     Returns ``{"ok", "problems", "plan", "tables", "bases", "bridges",

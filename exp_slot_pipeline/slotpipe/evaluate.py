@@ -27,7 +27,8 @@ import sqlite3
 import sys
 import time
 
-__all__ = ["evaluate", "render_report", "linking_sets", "execute", "ex_match"]
+__all__ = ["evaluate", "render_report", "linking_sets", "execute", "ex_match",
+           "dedupe_records"]
 
 # ---------------------------------------------------------------------------
 # parser (borrowed from exp_ast_slot, the parser of record)
@@ -359,15 +360,44 @@ def attribute(gold: dict, pred: dict, gold_shape: dict, pred_shape: dict,
     return tags or ["semantic_mismatch"]
 
 
+def dedupe_records(records: list[dict], how: str = "last") -> list[dict]:
+    """One record per question.
+
+    A resumed run appends a second record for the questions that failed, so the
+    same ``question_id`` can appear twice (a crashed attempt and the retry).  With
+    ``last`` the newest attempt wins (that is what the run actually produced last);
+    ``any`` keeps the newest attempt that solved the question.
+    """
+    if how in (None, "none"):
+        return list(records)
+    grouped: dict[str, list[dict]] = {}
+    for record in records:
+        grouped.setdefault(str(record.get("question_id")), []).append(record)
+    out: list[dict] = []
+    for group in grouped.values():
+        if how == "any":
+            solved = [r for r in group if _ran(r)]
+            out.append(solved[-1] if solved else group[-1])
+        else:
+            out.append(group[-1])
+    return out
+
+
+def _ran(record: dict) -> bool:
+    """Did any candidate of this record execute?"""
+    return any((c.get("exec") or {}).get("ok") for c in record.get("candidates") or [])
+
+
 # ---------------------------------------------------------------------------
 # driver
 # ---------------------------------------------------------------------------
 def evaluate(records: list[dict], questions: list[dict], cfg: dict,
-             limit: int = 0, progress=None) -> dict:
+             limit: int = 0, progress=None, dedupe: str = "last") -> dict:
     """Compute linking metrics, EX and error attribution for every record."""
     root = cfg.get("root") or os.path.dirname(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__))))
     parse_sql, annotate_intent, parse_errors = _load_parser(root)
+    from .pipeline import resolve_best          # local: keeps this module's imports light
     eval_cfg = cfg.get("eval") or {}
     db_dir = eval_cfg.get("sqlite_dir") or cfg["databases_dir"]
     timeout = float(eval_cfg.get("exec_seconds", 20))
@@ -382,6 +412,7 @@ def evaluate(records: list[dict], questions: list[dict], cfg: dict,
     gold_by_id = {}
     for item in questions:
         gold_by_id[str(item.get("question_id"))] = item
+    records = dedupe_records(records, dedupe)
     if limit:
         records = records[:limit]
 
@@ -407,9 +438,7 @@ def evaluate(records: list[dict], questions: list[dict], cfg: dict,
                          "error": str(exc)[:200]})
             continue
 
-        best_index = record.get("best")
-        pred = next((c for c in record.get("candidates") or []
-                     if c.get("index") == best_index), None)
+        pred = resolve_best(record.get("candidates") or [], record.get("best"))
         pred_sql = (pred or {}).get("sql") or ""
         pred_sets = {"tables": set(), "columns": set(), "by_clause": {}}
         pred_shape = _shape({"type": "Script", "stmts": []})

@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 from . import sqlite_meta
+from .fkprofile import infer_edges
 from .graph import build_graph
 from .schema import build_database_schema, load_type_lookup
 from .summarize import SummaryCache, llm_summary, table_card, template_summary
@@ -74,6 +75,7 @@ def build_all(cfg: dict, only_db: str | None = None,
     entries = []
     schema_databases = []
     total_tables = total_edges = total_isolated = total_components = 0
+    total_declared = total_profiled = 0
     databases_without_edges = 0
     total_chars = 0
     llm_calls = 0
@@ -89,6 +91,9 @@ def build_all(cfg: dict, only_db: str | None = None,
             profiles = [sqlite_meta.profile_table(con, t, cfg) for t in tables]
             schema_databases.append(build_database_schema(
                 con, db_id, profiles, cfg, type_lookup.get(db_id)))
+            profiled = {"edges": [], "stats": {}}
+            if cfg.get("profile_fks", True):
+                profiled = infer_edges(con, tables, profiles, cfg)
         finally:
             con.close()
 
@@ -105,9 +110,13 @@ def build_all(cfg: dict, only_db: str | None = None,
             summary_sources[label] = summary_sources.get(label, 0) + 1
             total_chars += len(summary)
 
-        graph = build_graph(tables, {p["name"]: p["fk_out"] for p in profiles})
+        graph = build_graph(tables, {p["name"]: p["fk_out"] for p in profiles},
+                            profiled["edges"])
+        graph["fk_profile"] = profiled["stats"]
         total_tables += len(tables)
         total_edges += len(graph["edges"])
+        total_declared += graph["edge_stats"]["declared"]
+        total_profiled += graph["edge_stats"]["profiled"]
         databases_without_edges += 0 if graph["edges"] else 1
         total_isolated += len(graph["isolated"])
         total_components += len(graph["components"])
@@ -122,7 +131,10 @@ def build_all(cfg: dict, only_db: str | None = None,
             "graph": graph,
         })
         llm_here = sum(1 for _, src, _ in summaries if src == "llm")
-        print(f"[db] {db_id:32s} tables={len(tables):3d} edges={len(graph['edges']):3d} "
+        print(f"[db] {db_id:32s} tables={len(tables):3d} "
+              f"edges={len(graph['edges']):3d} "
+              f"(declared={graph['edge_stats']['declared']:3d} "
+              f"profiled={graph['edge_stats']['profiled']:3d}) "
               f"isolated={len(graph['isolated']):2d} llm={llm_here:2d}", flush=True)
 
     if cache:
@@ -138,6 +150,8 @@ def build_all(cfg: dict, only_db: str | None = None,
             "databases": len(entries),
             "tables": total_tables,
             "edges": total_edges,
+            "edges_declared": total_declared,
+            "edges_profiled": total_profiled,
             "isolated_tables": total_isolated,
             "components": total_components,
             "databases_without_edges": databases_without_edges,

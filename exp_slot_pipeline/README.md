@@ -43,15 +43,18 @@ slotpipe/config.py            配置与 .env 加载
 slotpipe/llm.py               OpenAI 兼容 chat + JEV 客户端（都带重试）
 slotpipe/template.py          prompt、输出契约、结构校验（拒绝任何真实表名/列名/内联数据）
 slotpipe/fill.py              表槽/列槽的 noul 请求、角色过滤、作用域感知的别名绑定
-slotpipe/joincheck.py         连接解析（db_summary 的 graph.edges：按清单顺序找已声明外键）
+slotpipe/joincheck.py         连接解析（db_summary 的 graph.edges：声明外键 + 数据探查边）
 slotpipe/joinsynth.py         连接合成（把关系清单改写成左深 Join 链，ON 用真实外键列对）
 slotpipe/evaluate.py          评测：schema linking（SRR/P/R/F1）、EX、错例归因
+slotpipe/failures.py         失败分类：模板 / 槽位 / 连接 / 编译 / 执行 五层归因（离线）
 slotpipe/render.py            AST → SQLite（保守加括号，标识符一律加引号）
 slotpipe/pipeline.py          单题编排 + 只读执行校验 + 候选选择
 scripts/run_step1.py          批量运行（--limit / --offset / --resume）
 scripts/evaluate.py           评测入口（--records / --limit / 报告路径）
+scripts/analyze_failures.py   失败分类入口（--records / --dedupe / --json / --report）
 docs/01-step1.md              设计、契约、校验、复现、已知问题
 docs/02-eval.md               评测口径：linking 抽取规则、EX 语义、错因分类、限制
+docs/03-failures.md           失败分类：五层归因、证据、修复优先级
 ```
 
 ## 本次实跑（BIRD dev 前 24 题）
@@ -61,7 +64,8 @@ docs/02-eval.md               评测口径：linking 抽取规则、EX 语义、
 | 指标 | dev 前 10 题 | MINIDEV 前 6 题 |
 |---|---|---|
 | 候选模板 | 20 | 12 |
-| 填满并合成连接 | 19（1 判 `join_invalid`） | 10（2 判 `join_invalid`） |
+| 填满并合成连接 | 19（1 判 `join_invalid`） | 10（2 判 `join_invalid`；表槽补上 argmax 兜底后
+这两个不再失败） |
 | 能执行 | 18 / 19 | 10 / 10 |
 | 返回 ≥1 行 | 17 / 19 | 6 / 10 |
 | 带合成 join 的 SQL | 15 / 19 | 2（其余单表） |
@@ -74,20 +78,22 @@ complex 模板仍几乎不用 CTE/窗口函数——`complex_rounds` 只在失�
 ## FROM 只有关系清单，连接在编译前合成
 
 模板的 FROM 是一张**关系清单**（`[Table, Table, ...]`，每项可选 `"join": "LEFT"` 等），不写连接谓词。
-JEV 绑定完成后、`fill()` 之前，用 `exp_db_summary` 的 `graph.edges`（`from/to/pairs`）**确定性合成**连接：
+JEV 绑定完成后、`fill()` 之前，用 `exp_db_summary` 的 `graph.edges`（`from/to/pairs`，其中
+`source=declared` 是 DDL 声明的外键、`source=profiled` 是从数据探查出来的边）**确定性合成**连接：
 
 1. `resolve_joins`：在**全图**（外键作无向边）上做连通性搜索——第一个关系所在分量为主分量，其它分量的
    关系**被丢弃**；主分量内按最短路径接入，路径经过的未列出表成为**桥接表**（`max_bridges` 上限）。
-   连接种类取模板的 `join`，**模板未描述（含桥接表）用 `default_join: FULL`**。
+   连接种类取模板的 `join`，**模板未描述（含桥接表）用 `default_join: INNER`**（早前默认 `FULL`，中间结果过大、32 个候选撞上 20 s 执行预算，已改回 `INNER`）。
 2. `attach_joins`：把清单改写成左深 `Join` 链（桥接表作为普通 Table 加入），`ON` 用真实外键列对
    （复合键 AND），别名 `t1..tn`；被丢弃表的列槽由 `rebind_columns` 重选。
 
 `fill.join_strategy: synth`（默认）只在桥接超限等真问题时报 `join_invalid`；`cross` 退回逗号 FROM。
 执行校验另有 `fill.exec_seconds`（默认 20 s）墙钟预算，防止病态语句跑几百秒。
 
-实测：MINIDEV `qid 1476` 的 `transactions_1k` 无任何声明外键 → **被丢弃**，绑定到它的列槽重选到
-`yearmonth.Consumption`；`qid 1472` 模板未给种类 → `yearmonth FULL JOIN customers ON CustomerID`，
-执行 0.37 s（改造前同一题 708 s）；`frpm` + `satscores` 通过桥接 `schools` 连通并可执行。
+实测：`qid 1472` 模板未给种类 → `yearmonth INNER JOIN customers ON CustomerID`，执行 0.37 s
+（改造前同一题 708 s）；`frpm` + `satscores` 通过桥接 `schools` 连通并可执行。
+早前 `qid 1476` 的 `transactions_1k` 因为「无声明外键」被当成孤立点丢弃；`exp_db_summary` 补上
+数据探查边后 MINIDEV 的孤立表 3 → 0，用同一批模板重规划：29 个候选不再丢表，27 个重新编译后可执行。
 
 ## 评测
 
@@ -97,13 +103,19 @@ python scripts\evaluate.py --config configs\step1_bird_dev.yaml \
 ```
 
 输出 `outputs/reports/eval_report.md`（指标表 + 分库表 + 错因频次 + EX=0 案例）与
-`eval_details.json`（每题明细）。口径见 [docs/02-eval.md](docs/02-eval.md)：
+`eval_details.json`（每题明细）。MINIDEV 全量：EX **0.2020**、列 SRR 0.3940、列 F1 0.6578、表 F1 0.7653
+（`--exec-seconds 6`；`--dedupe last` 按题去重。修复这两个口径前的同一批记录是 0.1800）。
+口径见 [docs/02-eval.md](docs/02-eval.md)：
 
 - **Schema Linking**：预测与 gold 都用同一套 AST 抽取（含 JOIN 谓词里的键列），比较
   `table.column` 集合；列 SRR = "gold 列全被召回"的题占比，另给列/表的 P/R/F1（macro）。
 - **EX**（仅 BIRD）：两侧都执行，结果按行序无关多重集比较，忽略列名；数字 6 位小数、字符串 strip。
 - **错例分析**：按"有无 SQL / 执行失败 / 表差异 / 各子句列差异 / 聚合 / 过滤数 / 分组 / 排序 / LIMIT"
   的顺序给多标签归因。
+
+SQL 一直生成不出来（模板拒绝、槽位绑不上、连接被丢、渲染崩溃、SQLite 拒收）的原因分类见
+[docs/03-failures.md](docs/03-failures.md)：500 道唯一题里 51 道从未拿到可执行 SQL，其中模板 JSON
+不完整 50 个候选、执行期失败 86 个候选、渲染崩溃 23 条记录（12 题）；另有 176 个候选"能跑但 0 行"。
 
 ## 两个必须知道的坑
 
