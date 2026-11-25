@@ -1,4 +1,4 @@
-"""BIRD MiniDev: table and column relevance under an anonymized structure oracle."""
+"""BIRD MiniDev: table and column relevance with optional AST context."""
 import argparse
 import json
 import sys
@@ -21,7 +21,7 @@ def load(path):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--config", default=ROOT / "configs/gt_relevance_minidev.yaml")
+    p.add_argument("--config", default=ROOT / "configs/gt_relevance_no_ast_minidev.yaml")
     p.add_argument("--offset", type=int, default=0)
     p.add_argument("--limit", type=int)
     args = p.parse_args()
@@ -37,20 +37,20 @@ def main():
     evaluated = srr_count = 0
     with (out / "records.jsonl").open("x", encoding="utf-8") as fh, ProcessPoolExecutor(1) as pool:
         for item in questions:
-            db, gold = item["db_id"], item["SQL"]
+            db = item["db_id"]
             row = {"question_id": item["question_id"], "db_id": db, "calls": [],
                    "tables": [], "columns": [], "scores": {"table": [], "column": []},
                    "status": "ok"}
             try:
-                m = mask(gold, schemas[db])
-                state = {"question": item["question"], "evidence": item.get("evidence") or "",
-                         "slot_ast": m.template}
+                state = {"question": item["question"], "evidence": item.get("evidence") or ""}
+                if settings["include_slot_ast"]:
+                    state["slot_ast"] = mask(item["SQL"], schemas[db]).template
                 predict(state, summaries[db], schemas[db], cfg, row)
             except Exception as exc:
                 row.update(status="failed", error=f"{type(exc).__name__}: {exc}")
             try:
                 db_path = Path(cfg["databases_dir"]) / db / (db + ".sqlite")
-                metrics = pool.submit(evaluate_links, db_path, gold,
+                metrics = pool.submit(evaluate_links, db_path, item["SQL"],
                                       {"tables": row["tables"], "columns": row["columns"]}).result()
                 row["metrics"] = metrics
                 evaluated += 1

@@ -1,6 +1,6 @@
 # exp_slot_pipeline · 两阶段 schema 相关性实验
 
-直接运行 `scripts/run_gt.py` 默认使用 `configs/gt_relevance_minidev.yaml`。JEV 共享匿名查询结构，先批量判断全库表是否相关，再批量判断入选表的列是否相关。只评测表/列 P、R、F1 和列 SRR；不填槽、不执行 SQL 计算 EX。见[实验协议与复现命令](docs/05-relevance-minidev.md)。
+直接运行 `scripts/run_gt.py` 默认使用 `configs/gt_relevance_no_ast_minidev.yaml`：以原问题和 evidence 为题目上下文，从全库表卡片选表，再从入选表的列卡片选列，不参考 AST。带匿名 AST 的对照使用 `configs/gt_relevance_minidev.yaml`。两组均只评测表/列 P、R、F1 和列 SRR。见[无 AST 消融与复现命令](docs/06-relevance-no-ast.md)。
 
 ## 旧版实验（非当前入口）：LLM 生成模板
 

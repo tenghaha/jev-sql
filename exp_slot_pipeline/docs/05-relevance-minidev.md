@@ -18,7 +18,7 @@
 限量运行：
 
 ```powershell
-conda run -n znws python exp_slot_pipeline/scripts/run_gt.py --limit 1
+conda run -n znws python exp_slot_pipeline/scripts/run_gt.py --config exp_slot_pipeline/configs/gt_relevance_minidev.yaml --limit 1
 ```
 
 `outputs/runs/gt_relevance_minidev/<时间戳>/records.jsonl` 保存候选得分、预测和 GT 集合、逐题指标及调用规模；`summary.json` 保存阈值、各状态计数、有效分母与七项指标。全量运行使用同一入口，移除 `--limit`。

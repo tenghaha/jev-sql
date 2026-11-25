@@ -13,6 +13,7 @@ jev:
   timeout: 90
   retries: 2
 relevance:
+  include_slot_ast: true
   table_threshold: 0.5
   column_threshold: 0.5
   sample_chars: 80
