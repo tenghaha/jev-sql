@@ -22,7 +22,7 @@ def load(path):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--config", default=ROOT / "configs/gt_slot_choice_minidev.yaml")
+    p.add_argument("--config", default=ROOT / "configs/gt_role_choice_minidev.yaml")
     p.add_argument("--offset", type=int, default=0)
     p.add_argument("--limit", type=int)
     p.add_argument("--prepare-only", action="store_true", help="extract templates; no JEV or EX")

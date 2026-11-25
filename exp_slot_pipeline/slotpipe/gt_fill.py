@@ -36,9 +36,44 @@ def context_error(exc):
         r"context|too many tokens|token limit|maximum.*tokens|413|payload too large", str(exc), re.I)
 
 
-def slot_choices(ask, state, tables, slots, catalog, trace):
+ROLE_HINT = {
+    "MEASURE": "This column contributes to a result expression. Follow the enclosing operators "
+               "to identify what is returned, counted, aggregated, tested or used in arithmetic.",
+    "FILTER": "This column constrains which rows or groups qualify. Match the predicate and "
+              "its operands to the condition in the question or evidence.",
+    "JOINKEY": "This column links relations or matches an outer expression to a subquery. "
+               "Check this side of the match, its counterpart and their relation aliases.",
+    "DIMENSION": "This column defines a grouping or partitioning dimension. Identify the "
+                 "entity or attribute at which the result is grouped.",
+    "SORT": "This column determines ordering. Identify what is ranked, the ordering expression "
+            "and its direction, including ordering within a window.",
+}
+
+
+def column_paths(template):
+    paths = {}
+
+    def visit(node, path):
+        if isinstance(node, list):
+            for i, child in enumerate(node):
+                visit(child, f"{path}[{i}]")
+        elif isinstance(node, dict):
+            if node.get("type") == "Slot":
+                if node["kind"] == "column":
+                    paths[node["sid"]] = path
+                return
+            for key, child in node.items():
+                if isinstance(child, (dict, list)):
+                    visit(child, f"{path}{' > ' if path else ''}{node['type']}.{key}")
+
+    visit(template, "")
+    return paths
+
+
+def slot_choices(ask, state, tables, slots, catalog, trace, role_guidance=False):
     """One independent choice per occurrence; column ids remain stable across batches."""
     qs = {}
+    paths = column_paths(state["slot_ast"]) if role_guidance else {}
     for slot in slots:
         sid = slot["sid"]
         visible = {tables[t] for t in slot["owners"]}
@@ -47,6 +82,12 @@ def slot_choices(ask, state, tables, slots, catalog, trace):
         qs[sid] = {"type": "choice", "criteria": criteria,
                    "instructions": f"Which column ID best fills {slot['role']} slot {sid} in slot_ast? "
                    "Use the shared column cards. Different slots may use the same ID."}
+        if role_guidance:
+            qs[sid]["instructions"] += (
+                f" Role: {ROLE_HINT[slot['role']]} AST location: {paths[sid]}. "
+                "Interpret this role in the context of the entire slot_ast, including the surrounding "
+                "operators and related slots. Use the question and evidence to select the column ID; "
+                "choose none if no eligible column fits.")
     votes = {}
 
     def submit(sids):
@@ -148,7 +189,8 @@ def fill(question, evidence, template, slots, cards, schema, cfg, trace, call=je
                 votes.setdefault(int(option[3:]), []).append((score, *candidates[key]))
 
     if direction == "slot_to_column":
-        votes = slot_choices(ask, state, tables, col_slots, catalog, trace)
+        votes = slot_choices(ask, state, tables, col_slots, catalog, trace,
+                             role_guidance=settings.get("role_guidance", False))
     elif col_slots:
         submit({k: v for g in groups.values() for k, v in g.items()}, True)
     linked = []

@@ -24,7 +24,7 @@
 默认一次提交所有槽。超限后按槽二分，每批只携带其候选列的卡片，不删减任一槽的候选；单槽仍超限则记录失败。复现重复列样例：
 
 ```powershell
-conda run -n znws python exp_slot_pipeline/scripts/run_gt.py --limit 1
+conda run -n znws python exp_slot_pipeline/scripts/run_gt.py --config exp_slot_pipeline/configs/gt_slot_choice_minidev.yaml --limit 1
 ```
 
 真实 JEV 抽查 qid 1471：两种配置均选中 `customers`。新配置一次列请求提交两题，sid 2、3 均绑定 `customers.Currency`，没有空槽。表、列 F1 仍均为 1，EX 从基线的 0 变为 1；这是单题机制验证，不代表总体提升。
@@ -33,7 +33,9 @@ conda run -n znws python exp_slot_pipeline/scripts/run_gt.py --limit 1
 
 从仓库根目录运行：
 
-不带 `--config` 默认运行新版 `gt_slot_choice_minidev.yaml`。启动日志和 `summary.json` 均标明 `direction=slot_to_column`；要复现旧基线，显式传入 `--config exp_slot_pipeline/configs/gt_bird_minidev.yaml`。
+不带 `--config` 默认运行 `gt_role_choice_minidev.yaml`（`fill.role_guidance: true`）。每个列槽的英文问题说明其角色（度量、筛选、连接键、分组或排序），给出由公开模板提取的 AST 路径，并要求结合整个 AST、原问题与 evidence 判断。例如 `Select.expressions[0] > Count.this > Column.this` 表明此处选择的是 COUNT 的输入列。路径不含 GT 绑定或字面量；Stage 1、候选集、解码和评测均不变。
+
+无角色提示对照用 `--config exp_slot_pipeline/configs/gt_slot_choice_minidev.yaml`；旧列选槽基线用 `--config exp_slot_pipeline/configs/gt_bird_minidev.yaml`。各配置使用独立输出目录。
 
 ```powershell
 conda run -n znws python exp_slot_pipeline/scripts/run_gt.py --prepare-only
