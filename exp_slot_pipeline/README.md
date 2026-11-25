@@ -1,4 +1,8 @@
-# exp_slot_pipeline — 消融第一步：LLM 产 slot-AST 模板 → JEV 填槽 → SQL
+# exp_slot_pipeline · GT 结构给定的两阶段填槽实验
+
+直接运行 `scripts/run_gt.py` 默认使用 `configs/gt_slot_choice_minidev.yaml`：保留原 JOIN，JEV 先选表，再由每个列槽从共享列卡片中选择列 ID。仅复现旧版“列选槽”时才显式指定 `configs/gt_bird_minidev.yaml`。见[实验协议与复现命令](docs/04-gt-minidev.md)。
+
+## 旧版实验（非当前入口）：LLM 生成模板
 
 零样本（无示例）流水线，每题一个 LLM 调用产出 **2 个 schema 无关的 slot-AST 模板**，
 再用 JEV 的 `noul` 判定填表槽（表级摘要）与列槽（列级 schema），最后确定性反解析成 SQL。

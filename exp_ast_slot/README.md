@@ -1,5 +1,7 @@
 # exp_ast_slot — gold SQL → AST → 角色模板（与 schema、取值解耦）
 
+> 本目录下的手写解析器与 FROM 压平机制属于历史实验。当前 BIRD MiniDev GT 实验使用 SQLGlot 并保留 JOIN，入口和协议见[新版实验文档](../exp_slot_pipeline/docs/04-gt-minidev.md)。
+
 把 **BIRD（5 个 split）与 Spider2（2 个 split）共 12,838 条 gold SQL** 解析为 AST，再把每个
 具体列替换成一个**角色槽位**，得到脱离数据库 schema 的查询模板 + 一份 silver 标注。
 

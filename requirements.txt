@@ -4,6 +4,7 @@ PyYAML==6.0.2
 python-dotenv==1.2.2
 langchain-openai==1.0.0
 sqlparse==0.5.5
+sqlglot==28.10.1
 
 # Pulled in by langchain-openai; pinned for reproducible LLM calls.
 langchain-core==1.4.8

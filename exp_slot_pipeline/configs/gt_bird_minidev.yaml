@@ -1,0 +1,20 @@
+# Derived from step1_bird_dev.yaml. No template LLM or join synthesis.
+dataset: BIRD
+split: minidev
+db_summary_path: exp_db_summary/outputs/db_summary/bird_minidev.json
+schema_path: exp_db_summary/outputs/schema/bird_minidev.json
+questions_path: BIRD/MINIDEV/mini_dev_sqlite.json
+databases_dir: BIRD/MINIDEV/dev_databases
+output_dir: outputs/runs/gt_bird_minidev
+jev:
+  model: typesafe-ai/jev
+  endpoint_env: JEV_API_BASE
+  api_key_env: AI_GATEWAY_API_KEY
+  timeout: 90
+  retries: 2
+fill:
+  sample_chars: 80
+  batch_budget: 64000
+  question_budget: 32000
+eval:
+  exec_seconds: 20
