@@ -7,8 +7,16 @@ from .gt_eval import prf
 from .llm import jev_call
 
 
+def _noul(answer, key):
+    score = answer.get("noul", answer.get("yes"))
+    if type(score) not in (int, float) or not 0 <= score <= 1:
+        raise ValueError(f"invalid noul score for {key}")
+    return score
+
+
 def predict(state, cards, schema, cfg, record, call=jev_call):
     settings = cfg["relevance"]
+    bidirectional = bool(settings.get("bidirectional", False))
 
     def stage(level, candidates):
         threshold = settings[level + "_threshold"]
@@ -19,7 +27,11 @@ def predict(state, cards, schema, cfg, record, call=jev_call):
         for key, card in options.items():
             name = card["name"] if level == "table" else f"{card['table']}.{card['name']}"
             questions[key] = {"type": "noul", "instructions":
-                              f"Is the {level} {name} relevant to answering the question?"}
+                              f"Is the {level} {name} potentially applicable to answering the question?"}
+            if bidirectional:
+                # reverse phrasing: positive means the candidate is unrelated
+                questions[key + "r"] = {"type": "noul", "instructions":
+                                        f"Is the {level} {name} completely unrelated to the question?"}
         selected = []
         if questions:
             result = call({**state, "candidates": options, "task":
@@ -29,12 +41,19 @@ def predict(state, cards, schema, cfg, record, call=jev_call):
             record["calls"].append({"stage": level, "questions": len(questions),
                                     "usage": result.get("usage")})
             for key, card in options.items():
-                answer = result["answers"][key]
-                score = answer.get("noul", answer.get("yes"))
-                if type(score) not in (int, float) or not 0 <= score <= 1:
-                    raise ValueError(f"invalid noul score for {key}")
-                record["scores"][level].append({**card, "score": score})
-                if score >= threshold:
+                forward = _noul(result["answers"][key], key)
+                if not bidirectional:
+                    record["scores"][level].append({**card, "score": forward})
+                    if forward >= threshold:
+                        selected.append(card)
+                    continue
+                reverse = _noul(result["answers"][key + "r"], key + "r")
+                # only drop when both signals agree: reverse says unrelated and
+                # forward says not applicable; a single negative is not enough
+                keep = forward >= threshold or reverse < threshold
+                record["scores"][level].append({**card, "forward": forward,
+                                                "reverse": reverse, "kept": keep})
+                if keep:
                     selected.append(card)
         return selected
 

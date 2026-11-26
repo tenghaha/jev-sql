@@ -21,7 +21,7 @@ def load(path):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--config", default=ROOT / "configs/gt_relevance_no_ast_minidev.yaml")
+    p.add_argument("--config", default=ROOT / "configs/gt_relevance_bidir_minidev.yaml")
     p.add_argument("--offset", type=int, default=0)
     p.add_argument("--limit", type=int)
     args = p.parse_args()

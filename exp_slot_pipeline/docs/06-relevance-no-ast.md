@@ -7,10 +7,12 @@
 从仓库根目录限量复现：
 
 ```powershell
-# 默认：无 AST；输出到 outputs/runs/gt_relevance_no_ast_minidev/<时间戳>/
-conda run -n znws python exp_slot_pipeline/scripts/run_gt.py --limit 1
+# 无 AST 单问；输出到 outputs/runs/gt_relevance_no_ast_minidev/<时间戳>/
+conda run -n znws python exp_slot_pipeline/scripts/run_gt.py --config exp_slot_pipeline/configs/gt_relevance_no_ast_minidev.yaml --limit 1
 # 对照：有 AST；输出到 outputs/runs/gt_relevance_minidev/<时间戳>/
 conda run -n znws python exp_slot_pipeline/scripts/run_gt.py --config exp_slot_pipeline/configs/gt_relevance_minidev.yaml --limit 1
 ```
+
+默认入口已改为[正逆双向提问](07-relevance-bidir.md)（同样不含 AST）；本页两组需显式指定配置。
 
 输出路径相对于 `exp_slot_pipeline/`。消融配置为 `configs/gt_relevance_no_ast_minidev.yaml`；启动日志和 `summary.json` 中的 `relevance.include_slot_ast` 标明实际实验条件。
