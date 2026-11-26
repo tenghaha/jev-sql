@@ -1,0 +1,52 @@
+# EM-style loop on a single MiniDev database: JEV initialises the schema set and
+# scores each round; the language model writes the SQL, which is parsed locally.
+db_id: student_club
+dataset: BIRD
+split: minidev
+db_summary_path: exp_db_summary/outputs/db_summary/bird_minidev.json
+schema_path: exp_db_summary/outputs/schema/bird_minidev.json
+questions_path: BIRD/MINIDEV/mini_dev_sqlite.json
+databases_dir: BIRD/MINIDEV/dev_databases
+output_dir: outputs/runs/em_student_club
+
+template_llm:
+  model_env: OPENAI_API_MODEL
+  base_url_env: OPENAI_API_BASE
+  api_key_env: OPENAI_API_KEY
+  temperature: 0.0
+  max_tokens: 1200
+  thinking: disabled
+  timeout: 180
+
+jev:
+  model: typesafe-ai/jev
+  endpoint_env: JEV_API_BASE
+  api_key_env: AI_GATEWAY_API_KEY
+  timeout: 90
+  retries: 2
+
+# Initialisation thresholds are overridden by em.init; sample length is shared.
+relevance:
+  include_slot_ast: false
+  bidirectional: false
+  table_threshold: 0.3
+  column_threshold: 0.3
+  sample_chars: 80
+
+em:
+  max_iterations: 2
+  init:
+    table_threshold: 0.3
+    column_threshold: 0.3
+  column_add: 0.5      # unused column joins the set at or above this score
+  column_drop: 0.35    # used column leaves the set below this score
+  requirement_cover: 0.5
+  global_fit: 0.9      # early stop when the query is judged to answer the question
+  max_requirements: 6
+  max_bridges: 4
+  sample_chars: 80
+  llm:
+    rounds: 2          # attempts per round when the output is invalid
+
+eval:
+  exec_seconds: 20

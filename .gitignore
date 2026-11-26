@@ -6,3 +6,4 @@ logs/
 tmp/
 outputs/
 .env
+.trae

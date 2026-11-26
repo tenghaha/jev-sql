@@ -11,7 +11,7 @@ import urllib.request
 
 import requests
 
-__all__ = ["chat", "jev_call", "extract_json"]
+__all__ = ["chat", "chat_usage", "jev_call", "extract_json"]
 
 
 # ---------------------------------------------------------------------------
@@ -19,6 +19,12 @@ __all__ = ["chat", "jev_call", "extract_json"]
 # ---------------------------------------------------------------------------
 def chat(prompt: str, cfg: dict, system: str | None = None,
          max_tokens: int | None = None) -> str | None:
+    return chat_usage(prompt, cfg, system, max_tokens)[0]
+
+
+def chat_usage(prompt: str, cfg: dict, system: str | None = None,
+               max_tokens: int | None = None) -> tuple[str | None, dict | None]:
+    """Single-turn chat; returns ``(content, usage)`` so callers can bill tokens."""
     llm_cfg = cfg.get("template_llm") or {}
     api_key = os.environ.get(llm_cfg.get("api_key_env", "OPENAI_API_KEY"))
     base = (os.environ.get(llm_cfg.get("base_url_env", "OPENAI_API_BASE")) or "").rstrip("/")
@@ -49,12 +55,14 @@ def chat(prompt: str, cfg: dict, system: str | None = None,
             payload = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         print(f"[llm] HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:300]}")
-        return None
+        return None, None
     except (urllib.error.URLError, TimeoutError) as exc:
         print(f"[llm] {type(exc).__name__}: {exc}")
-        return None
+        return None, None
     choice = (payload.get("choices") or [{}])[0]
-    return ((choice.get("message") or {}).get("content") or "").strip() or None
+    usage = payload.get("usage")
+    content = ((choice.get("message") or {}).get("content") or "").strip() or None
+    return content, usage if isinstance(usage, dict) else None
 
 
 def extract_json(text: str) -> dict:

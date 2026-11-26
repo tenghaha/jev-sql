@@ -1,5 +1,7 @@
 # exp_slot_pipeline · 两阶段 schema 相关性实验
 
+EM 式 SQL 生成实验：`scripts/run_em.py`。单库配置 `configs/em_minidev_student_club.yaml`（`student_club`，最多 2 轮），全量配置 `configs/em_bird_minidev.yaml`（11 库、500 题）。JEV 先给宽召回的表列集，LLM 写 SQL，JEV 再评列责任与需求覆盖并反馈重写；逐题记录耗时与 LLM/JEV token。见[方法与复现](docs/08-em-loop.md)。
+
 直接运行 `scripts/run_gt.py` 默认使用 `configs/gt_relevance_bidir_minidev.yaml`：以原问题和 evidence 为题目上下文，每张表、每个候选列各答一正一逆两道 `noul`，只有逆向判无关且正向判不适用时才剔除。无 AST 单问基线为 `configs/gt_relevance_no_ast_minidev.yaml`，带匿名 AST 的对照为 `configs/gt_relevance_minidev.yaml`。均只评测表/列 P、R、F1 和列 SRR。见[双向提问协议与复现命令](docs/07-relevance-bidir.md)。
 
 ## 旧版实验（非当前入口）：LLM 生成模板

@@ -14,7 +14,7 @@ def _noul(answer, key):
     return score
 
 
-def predict(state, cards, schema, cfg, record, call=jev_call):
+def predict(state, cards, schema, cfg, record, call=jev_call, trace=None):
     settings = cfg["relevance"]
     bidirectional = bool(settings.get("bidirectional", False))
 
@@ -34,10 +34,13 @@ def predict(state, cards, schema, cfg, record, call=jev_call):
                                         f"Is the {level} {name} completely unrelated to the question?"}
         selected = []
         if questions:
-            result = call({**state, "candidates": options, "task":
-                           "Identify all relevant schema elements, including those needed for joins, "
-                           "filters, grouping and ordering. Judge each candidate independently."},
-                          questions, cfg)
+            payload = {**state, "candidates": options, "task":
+                       "Identify all relevant schema elements, including those needed for joins, "
+                       "filters, grouping and ordering. Judge each candidate independently."}
+            result = call(payload, questions, cfg)
+            if trace is not None:
+                trace.append({"stage": level, "state": payload, "questions": questions,
+                              "answers": result["answers"], "usage": result.get("usage")})
             record["calls"].append({"stage": level, "questions": len(questions),
                                     "usage": result.get("usage")})
             for key, card in options.items():
