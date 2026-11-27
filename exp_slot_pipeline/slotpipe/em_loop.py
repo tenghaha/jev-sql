@@ -20,12 +20,14 @@ iteration instead of trusting the last one.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import sqlglot
 from sqlglot import exp
 from sqlglot.optimizer.scope import traverse_scope
 
 from .em_graph import adjacency, build_view, closure, column_index
+from .gt_eval import check_prediction
 from .llm import chat_usage, extract_json, jev_call
 from .relevance import predict as relevance_predict
 
@@ -174,6 +176,18 @@ def _feedback_text(feedback: dict | None) -> str:
         lines.append(str(feedback["sql"]))
     if feedback.get("problems"):
         lines.append("REJECTED: " + "; ".join(map(str, feedback["problems"])))
+    execution = feedback.get("execution_check")
+    if execution:
+        detail = f"status={execution['status']}"
+        if execution.get("row_count") is not None:
+            detail += f", rows={execution['row_count']}"
+            if execution.get("truncated"):
+                detail += "+"
+        lines.append("EXECUTION CHECK: " + detail)
+        if execution.get("error"):
+            lines.append("EXECUTION ERROR: " + str(execution["error"]))
+        elif execution.get("status") == "empty_result":
+            lines.append("The query ran but returned no rows; recheck joins, filters and values.")
     unmet = feedback.get("unmet_requirements") or []
     if unmet:
         lines.append("UNMET REQUIREMENTS:")
@@ -260,7 +274,8 @@ def _score(answer, key: str) -> float:
 
 def estep(question: str, evidence: str, allowed_columns: list[tuple[str, str]],
           scores: dict, reqs: list[dict], sql: str, index: dict, cfg: dict,
-          jev=jev_call, trace: list | None = None) -> dict:
+          execution_check: dict | None = None, jev=jev_call,
+          trace: list | None = None) -> dict:
     """One E step: pending column questions, then requirement coverage.
 
     Column responsibility is query independent, hence cached in ``scores``;
@@ -300,22 +315,39 @@ def estep(question: str, evidence: str, allowed_columns: list[tuple[str, str]],
     requirement_questions["g"] = {"type": "noul", "instructions":
                                   "Does this query fully answer the question, including every "
                                   "condition and the requested output?"}
+    if execution_check is not None:
+        requirement_questions["x"] = {
+            "type": "noul",
+            "instructions": (
+                "Considering the deterministic execution check, is this query operationally "
+                "successful? A syntax error, semantic table/column error, runtime error, or "
+                "empty result should receive a low score; a normal non-empty result should "
+                "receive a high score."
+            ),
+        }
     judge_state = {"question": question, "evidence": evidence or "", "query": sql,
                    "task": "Check one candidate SQL against the question."}
+    if execution_check is not None:
+        judge_state["execution_check"] = execution_check
     answer = jev(judge_state, requirement_questions, cfg)
     if trace is not None:
         trace.append({"stage": "requirements", "state": judge_state,
                       "questions": requirement_questions,
                       "answers": answer["answers"], "usage": answer.get("usage")})
-    calls.append({"stage": "requirements", "questions": len(requirement_questions),
+    calls.append({"stage": "estep", "questions": len(requirement_questions),
                   "usage": answer.get("usage")})
     judged = []
     for position, requirement in enumerate(reqs):
         key = f"r{position}"
         judged.append({**requirement, "score": _score(answer["answers"][key], key)})
-    return {"requirement_scores": judged,
-            "global_fit": _score(answer["answers"]["g"], "g"),
-            "calls": calls}
+    return {
+        "requirement_scores": judged,
+        "global_fit": _score(answer["answers"]["g"], "g"),
+        "execution_score": (
+            _score(answer["answers"]["x"], "x") if execution_check is not None else None
+        ),
+        "calls": calls,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -383,6 +415,7 @@ def _init_cfg(cfg: dict) -> dict:
 
 def run_question(item: dict, summary_db: dict, schema_db: dict, cfg: dict,
                  record: dict, jev=jev_call, llm=chat_usage,
+                 checker=check_prediction,
                  debug: dict | None = None) -> dict:
     """Run E0 + up to ``em.max_iterations`` rounds; every round is recorded."""
     em = cfg["em"]
@@ -430,6 +463,10 @@ def run_question(item: dict, summary_db: dict, schema_db: dict, cfg: dict,
         debug["requirements"] = {"parsed": reqs, "ok": plan["ok"],
                                  "error": plan.get("error"), "trace": req_trace}
 
+    execution_cfg = em.get("execution_check") or {}
+    execution_enabled = bool(execution_cfg.get("enabled", False))
+    db_path = (Path(cfg["databases_dir"]) / item["db_id"]
+               / f"{item['db_id']}.sqlite")
     feedback, previous_sql, stopped = None, None, "max_iterations"
     cover = float(em["requirement_cover"])
     for k in range(1, int(em["max_iterations"]) + 1):
@@ -454,9 +491,18 @@ def run_question(item: dict, summary_db: dict, schema_db: dict, cfg: dict,
 
         sql = written["sql"]
         used = {(str(t).casefold(), str(c).casefold()) for t, c in written["columns"]}
+        execution_check = None
+        if execution_enabled:
+            execution_check = checker(
+                db_path,
+                sql,
+                float(execution_cfg.get("seconds", cfg["eval"]["exec_seconds"])),
+                int(execution_cfg.get("max_rows", 1000)),
+            )
         jev_trace = [] if debug is not None else None
         judged = estep(state["question"], state["evidence"], sorted(current), scores, reqs,
-                       sql, index, cfg, jev, trace=jev_trace)
+                       sql, index, cfg, execution_check=execution_check,
+                       jev=jev, trace=jev_trace)
         coverage = (sum(1 for r in judged["requirement_scores"] if r["score"] >= cover)
                     / len(judged["requirement_scores"])) if judged["requirement_scores"] else None
         row.update(sql=sql, problems=[], used_columns=sorted(_label(x) for x in used),
@@ -465,6 +511,9 @@ def run_question(item: dict, summary_db: dict, schema_db: dict, cfg: dict,
                    requirement_scores=judged["requirement_scores"],
                    global_fit=judged["global_fit"], coverage=coverage,
                    calls=judged["calls"])
+        if execution_check is not None:
+            row.update(execution_check=execution_check,
+                       execution_score=judged["execution_score"])
         record["calls"] += judged["calls"]
 
         update = update_sets(current, scores, used, cfg, join_keys)
@@ -490,6 +539,7 @@ def run_question(item: dict, summary_db: dict, schema_db: dict, cfg: dict,
             "dropped_columns": sorted(_label(x) for x in removed_keys),
             "added_columns": sorted(_label(x) for x in update["added"]),
             "disconnected": closed["disconnected"],
+            "execution_check": execution_check,
         }
         if debug is not None:
             debug.setdefault("rounds", []).append({
@@ -497,12 +547,24 @@ def run_question(item: dict, summary_db: dict, schema_db: dict, cfg: dict,
                 "requirements": reqs,
                 "allowed_columns": row["allowed_columns"],
                 "used_columns": row["used_columns"],
-                "set_changes": row["set_changes"], "feedback": feedback})
+                "set_changes": row["set_changes"],
+                "execution_check": execution_check,
+                "execution_score": judged["execution_score"],
+                "feedback": feedback})
         current, tables = next_columns, next_tables
         if unchanged:
             stopped = "fixed_point"
             break
-        if (judged["global_fit"] >= float(em["global_fit"])
+        execution_ready = (
+            not execution_enabled
+            or (
+                execution_check["status"] == "normal_result"
+                and judged["execution_score"]
+                >= float(execution_cfg.get("score_threshold", 0.5))
+            )
+        )
+        if (execution_ready
+                and judged["global_fit"] >= float(em["global_fit"])
                 and (coverage is None or coverage == 1.0)):
             stopped = "global_fit"
             break
@@ -513,10 +575,22 @@ def run_question(item: dict, summary_db: dict, schema_db: dict, cfg: dict,
 
 
 def _pick(iterations: list[dict]) -> dict | None:
-    """Best valid round: global fit, then coverage, then the earliest round."""
+    """Best valid round: execution, JEV scores, coverage, then earlier round."""
     valid = [row for row in iterations if row.get("valid")]
     if not valid:
         return None
-    return max(valid, key=lambda row: (row.get("global_fit") or 0.0,
+    return max(valid, key=lambda row: (_execution_rank(row),
+                                       row.get("execution_score") or 0.0,
+                                       row.get("global_fit") or 0.0,
                                        row.get("coverage") if row.get("coverage") is not None else -1,
                                        -row["k"]))
+
+
+def _execution_rank(row: dict) -> int:
+    """Prefer normal results, then unchecked/empty results, then errors."""
+    status = (row.get("execution_check") or {}).get("status")
+    if status == "normal_result":
+        return 2
+    if status in (None, "empty_result"):
+        return 1
+    return 0

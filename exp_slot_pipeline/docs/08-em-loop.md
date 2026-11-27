@@ -173,7 +173,9 @@ gold SQL 只出现在这一节；它不进入 prompt、JEV state 或反馈文本
 | `em.max_requirements` | 6 | 清单长度上限 |
 | `em.llm.rounds` | 2 | 单轮内非法输出的重试次数 |
 
-全量配置 `configs/em_bird_minidev.yaml` 与上表仅有两处不同：去掉 `db_id`（覆盖全部 11 个库、500 题），`em.max_iterations` 为 **3**（单库为 2）；其余项（含 `max_requirements` 6、滞回 0.5/0.35、`global_fit` 0.9）完全一致。输出目录为 `outputs/runs/em_bird_minidev/`。v1 全量基线：`20261126_135936_199064`（EX 0.504、列 F1 0.862、SRR 0.658）。
+全量配置 `configs/em_bird_minidev.yaml` 去掉 `db_id`（覆盖全部 11 个库、500 题），`em.max_iterations` 为 **3**，并把滞回阈值调整为 `column_add: 0.8`、`column_drop: 0.2`；`max_requirements` 仍为 6，`global_fit` 仍为 0.9。输出目录为 `outputs/runs/em_bird_minidev/`。v1 全量基线：`20261126_135936_199064`（EX 0.504、列 F1 0.862、SRR 0.658）。
+
+v1.1 保留本章的宽松 M/E 契约，只在 M 步与 E 步之间加入只读执行检查，见 [09-em-v1.1-execution-feedback](09-em-v1.1-execution-feedback.md)。
 
 ```powershell
 # 单库

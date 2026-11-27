@@ -6,6 +6,69 @@ from contextlib import closing
 from pathlib import Path
 
 
+def _execution_error_status(error: str) -> str:
+    """Map SQLite errors to stable checker categories."""
+    message = error.casefold()
+    if any(text in message for text in (
+            "syntax error", "incomplete input", "unrecognized token",
+            "near ", "misuse of aggregate")):
+        return "syntax_error"
+    if any(text in message for text in (
+            "no such table", "no such column", "ambiguous column",
+            "has no column named")):
+        return "semantic_error"
+    return "runtime_error"
+
+
+def check_prediction(path, sql, seconds, max_rows=1000):
+    """Compile and run one predicted SELECT on a read-only SQLite database.
+
+    This checker uses no gold SQL.  It returns only bounded result metadata so
+    the inference trace does not contain full database results.
+    """
+    uri = Path(path).resolve().as_uri() + "?mode=ro"
+    result = {
+        "status": "runtime_error",
+        "ok": False,
+        "executed": False,
+        "row_count": None,
+        "truncated": False,
+        "columns": [],
+        "error": None,
+    }
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=seconds)) as con:
+            con.execute("PRAGMA query_only = ON").close()
+            end = time.monotonic() + seconds
+            con.set_progress_handler(lambda: int(time.monotonic() >= end), 1000)
+            try:
+                con.execute("EXPLAIN " + sql).close()
+            except sqlite3.Error as exc:
+                error = str(exc)
+                result.update(status=_execution_error_status(error), error=error)
+                return result
+            try:
+                with closing(con.execute(sql)) as cursor:
+                    rows = cursor.fetchmany(int(max_rows) + 1)
+                    truncated = len(rows) > int(max_rows)
+                    count = min(len(rows), int(max_rows))
+                    status = "normal_result" if rows else "empty_result"
+                    result.update(
+                        status=status,
+                        ok=status == "normal_result",
+                        executed=True,
+                        row_count=count,
+                        truncated=truncated,
+                        columns=[str(item[0]) for item in (cursor.description or [])],
+                    )
+            except sqlite3.Error as exc:
+                error = str(exc)
+                result.update(status=_execution_error_status(error), error=error)
+    except sqlite3.Error as exc:
+        result["error"] = str(exc)
+    return result
+
+
 def prf(pred, gold):
     tp = len(pred & gold)
     p = tp / len(pred) if pred else float(not gold)

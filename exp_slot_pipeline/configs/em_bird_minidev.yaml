@@ -36,8 +36,8 @@ em:
   init:
     table_threshold: 0.3
     column_threshold: 0.3
-  column_add: 0.5      # unused column joins the set at or above this score
-  column_drop: 0.35    # used column leaves the set below this score
+  column_add: 0.8      # unused column joins the set at or above this score
+  column_drop: 0.2    # used column leaves the set below this score
   requirement_cover: 0.5
   global_fit: 0.9      # early stop when the query is judged to answer the question
   max_requirements: 6

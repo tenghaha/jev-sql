@@ -40,12 +40,23 @@ def _executed(metrics: dict) -> bool:
     return metrics.get("pred_error") is None and metrics.get("ex") is not None
 
 
+def _execution_rank(row: dict) -> int:
+    status = (row.get("execution_check") or {}).get("status")
+    if status == "normal_result":
+        return 2
+    if status in (None, "empty_result"):
+        return 1
+    return 0
+
+
 def choose(rows: list[dict], k: int) -> dict | None:
-    """Best round up to ``k``: executable, global fit, coverage, earlier round."""
+    """Best round up to ``k``: checker, executable, JEV scores, earlier round."""
     valid = [row for row in rows if row.get("valid") and row.get("sql") and row["k"] <= k]
     if not valid:
         return None
-    return max(valid, key=lambda row: (_executed(row.get("metrics") or {}),
+    return max(valid, key=lambda row: (_execution_rank(row),
+                                       _executed(row.get("metrics") or {}),
+                                       row.get("execution_score") or 0.0,
                                        row.get("global_fit") or 0.0,
                                        row.get("coverage") if row.get("coverage") is not None else -1,
                                        -row["k"]))
@@ -65,11 +76,7 @@ def _usage_tokens(usage: dict | None) -> tuple[int, int]:
 
 
 def _tokens(calls: list[dict]) -> dict:
-    """Token totals per client; v1 attributes ``requirements`` to the LLM.
-
-    The E-step requirement call shares the stage name with the checklist call,
-    so its usage lands in the LLM bucket - kept for parity with v1 artefacts.
-    """
+    """Token totals per client; checklist/SQL use the LLM, other stages use JEV."""
     llm_stages = {"requirements", "sql"}
     buckets = {"jev": [0, 0], "llm": [0, 0]}
     for call in calls:
@@ -85,6 +92,19 @@ def _percentile(values: list[float], q: float) -> float | None:
         return None
     ordered = sorted(values)
     return round(ordered[min(len(ordered) - 1, int(q * (len(ordered) - 1)))], 2)
+
+
+def _problem_type(problem: str) -> str:
+    message = str(problem).casefold()
+    if "parse error" in message or "empty sql" in message or "exactly one statement" in message:
+        return "syntax_error"
+    if any(text in message for text in (
+            "unknown column", "unknown alias", "ambiguous column",
+            "not in the allowed set", "no from relation")):
+        return "semantic_error"
+    if "empty model output" in message or "no json object" in message:
+        return "model_output_error"
+    return "other"
 
 
 def main() -> int:
@@ -120,6 +140,13 @@ def main() -> int:
     jev_questions = 0
     seconds_seen: list[float] = []
     token_totals = {"jev": [0, 0], "llm": [0, 0]}
+    stop_counts, stop_ex = Counter(), Counter()
+    best_k_counts, checker_statuses = Counter(), Counter()
+    transition_counts, problem_types = Counter(), Counter()
+    round_diagnostics: dict[int, Counter] = {}
+    execution_score_total = execution_score_count = 0
+    no_valid_sql = no_normal_result = execution_rescued = 0
+    execution_enabled = bool((cfg["em"].get("execution_check") or {}).get("enabled", False))
     with (out / "records.jsonl").open("x", encoding="utf-8") as fh, ProcessPoolExecutor(1) as pool:
         for index, item in enumerate(questions):
             started = time.perf_counter()
@@ -138,12 +165,41 @@ def main() -> int:
             seconds = float(cfg["eval"]["exec_seconds"])
             for row in record["iterations"]:
                 rounds_total += 1
+                round_stats = round_diagnostics.setdefault(row["k"], Counter())
+                round_stats["attempted"] += 1
                 if row.get("valid") and row.get("sql"):
                     valid_rounds += 1
+                    round_stats["valid_sql"] += 1
                     row["metrics"] = pool.submit(evaluate, db_path, item["SQL"], row["sql"], {},
                                                  seconds).result()
                 else:
                     row["metrics"] = {"ex": 0}
+                    for problem in row.get("problems") or []:
+                        problem_types[_problem_type(problem)] += 1
+                round_stats["ex"] += row["metrics"].get("ex", 0)
+                check = row.get("execution_check") or {}
+                status = check.get("status")
+                if status:
+                    checker_statuses[status] += 1
+                    round_stats[status] += 1
+                if row.get("execution_score") is not None:
+                    execution_score_total += float(row["execution_score"])
+                    execution_score_count += 1
+            valid_sequence = [row for row in record["iterations"]
+                              if row.get("valid") and row.get("sql")]
+            for previous, current in zip(valid_sequence, valid_sequence[1:]):
+                transition_counts[
+                    f"{previous['metrics'].get('ex', 0)}->{current['metrics'].get('ex', 0)}"
+                ] += 1
+            statuses = [(row.get("execution_check") or {}).get("status")
+                        for row in record["iterations"]]
+            statuses = [status for status in statuses if status]
+            if statuses and statuses[0] != "normal_result" and "normal_result" in statuses[1:]:
+                execution_rescued += 1
+            if not valid_sequence:
+                no_valid_sql += 1
+            if execution_enabled and "normal_result" not in statuses:
+                no_normal_result += 1
             if record.get("status") == "ok":
                 final = choose(record["iterations"], cfg["em"]["max_iterations"])
                 record["best_k"] = final["k"] if final else None
@@ -152,6 +208,10 @@ def main() -> int:
                     evaluate, db_path, item["SQL"], "", {}, seconds).result()
                 record["metrics"] = metrics
                 evaluated += 1
+                stop = record.get("stopped") or "unknown"
+                stop_counts[stop] += 1
+                stop_ex[stop] += metrics["ex"]
+                best_k_counts[str(record["best_k"]) if record["best_k"] is not None else "none"] += 1
                 totals["ex"] += metrics["ex"]
                 for level in ("table", "column"):
                     for key in ("precision", "recall", "f1"):
@@ -160,7 +220,7 @@ def main() -> int:
                 if value is not None:
                     totals["column_srr"] += value
                     covered += 1
-                for k in (1, 2):
+                for k in range(1, int(cfg["em"]["max_iterations"]) + 1):
                     picked = choose(record["iterations"], k)
                     ex_at[k] += (picked["metrics"]["ex"] if picked else 0)
                 if final and final.get("coverage") is not None:
@@ -200,7 +260,10 @@ def main() -> int:
         "config": Path(args.config).name, "db_id": db_filter or "all",
         "rounds": cfg["em"]["max_iterations"], "questions": len(questions),
         "status": dict(counts), "evaluated": evaluated,
-        "ex_at": {f"ex@{k}": round(ex_at[k] / evaluated, 4) if evaluated else None for k in (1, 2)},
+        "ex_at": {
+            f"ex@{k}": round(ex_at[k] / evaluated, 4) if evaluated else None
+            for k in range(1, int(cfg["em"]["max_iterations"]) + 1)
+        },
         "macro": {f"{level}_{key}": mean(f"{level}_{key}", evaluated)
                   for level in ("table", "column") for key in ("precision", "recall", "f1")} | {
             "ex": mean("ex", evaluated), "column_srr": mean("column_srr", covered),
@@ -208,6 +271,41 @@ def main() -> int:
         "valid_sql_rate": round(valid_rounds / rounds_total, 4) if rounds_total else None,
         "mean_rounds": round(rounds_total / len(questions), 2) if questions else None,
         "jev_questions": jev_questions,
+        "diagnostics": {
+            "stop_reasons": {
+                key: {"questions": stop_counts[key],
+                      "ex": round(stop_ex[key] / stop_counts[key], 4)}
+                for key in sorted(stop_counts)
+            },
+            "best_k": dict(sorted(best_k_counts.items())),
+            "no_valid_sql": no_valid_sql,
+            "m_step_problem_types": dict(problem_types),
+            "round_transitions": dict(transition_counts),
+            "per_round": {
+                str(k): {
+                    **dict(stats),
+                    "valid_sql_rate": round(stats["valid_sql"] / stats["attempted"], 4)
+                    if stats["attempted"] else None,
+                    "ex_rate": round(stats["ex"] / stats["attempted"], 4)
+                    if stats["attempted"] else None,
+                }
+                for k, stats in sorted(round_diagnostics.items())
+            },
+            "execution_check": {
+                "enabled": execution_enabled,
+                "statuses": dict(checker_statuses),
+                "normal_result_rate": (
+                    round(checker_statuses["normal_result"] / sum(checker_statuses.values()), 4)
+                    if checker_statuses else None
+                ),
+                "mean_jev_score": (
+                    round(execution_score_total / execution_score_count, 4)
+                    if execution_score_count else None
+                ),
+                "rescued_questions": execution_rescued,
+                "questions_without_normal_result": no_normal_result,
+            },
+        },
         "debug": bool(args.debug),
         "seconds": {"total": round(sum(seconds_seen), 2),
                     "mean": round(sum(seconds_seen) / len(seconds_seen), 2) if seconds_seen else None,
