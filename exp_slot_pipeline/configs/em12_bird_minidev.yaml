@@ -1,0 +1,57 @@
+# EM v1.2: v1.1 execution feedback plus monotonic requirement expansion.
+dataset: BIRD
+split: minidev
+db_summary_path: exp_db_summary/outputs/db_summary/bird_minidev.json
+schema_path: exp_db_summary/outputs/schema/bird_minidev.json
+questions_path: BIRD/MINIDEV/mini_dev_sqlite.json
+databases_dir: BIRD/MINIDEV/dev_databases
+output_dir: outputs/runs/em12_bird_minidev
+
+template_llm:
+  model_env: OPENAI_API_MODEL
+  base_url_env: OPENAI_API_BASE
+  api_key_env: OPENAI_API_KEY
+  temperature: 0.0
+  max_tokens: 1200
+  thinking: disabled
+  timeout: 180
+
+jev:
+  model: typesafe-ai/jev
+  endpoint_env: JEV_API_BASE
+  api_key_env: AI_GATEWAY_API_KEY
+  timeout: 90
+  retries: 2
+
+relevance:
+  include_slot_ast: false
+  bidirectional: false
+  table_threshold: 0.3
+  column_threshold: 0.3
+  sample_chars: 80
+
+em:
+  max_iterations: 3
+  init:
+    table_threshold: 0.3
+    column_threshold: 0.3
+  column_add: 0.8
+  column_drop: 0.2
+  requirement_cover: 0.5
+  global_fit: 0.9
+  max_requirements: 6
+  max_bridges: 4
+  sample_chars: 80
+  llm:
+    rounds: 2
+  execution_check:
+    enabled: true
+    seconds: 20
+    max_rows: 1000
+    score_threshold: 0.5
+  requirement_expansion:
+    enabled: true
+    max_requirements: 8
+
+eval:
+  exec_seconds: 20

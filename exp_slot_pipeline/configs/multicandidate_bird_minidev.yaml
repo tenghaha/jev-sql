@@ -1,0 +1,25 @@
+# Full-schema one-call multi-candidate experiment on a fixed random sample.
+dataset: BIRD
+split: minidev
+db_summary_path: exp_db_summary/outputs/db_summary/bird_minidev.json
+schema_path: exp_db_summary/outputs/schema/bird_minidev.json
+questions_path: BIRD/MINIDEV/mini_dev_sqlite.json
+databases_dir: BIRD/MINIDEV/dev_databases
+output_dir: outputs/runs/multicandidate_bird_minidev
+
+template_llm:
+  model_env: OPENAI_API_MODEL
+  base_url_env: OPENAI_API_BASE
+  api_key_env: OPENAI_API_KEY
+  temperature: 0.7
+  max_tokens: 12000
+  thinking: disabled
+  timeout: 240
+
+experiment:
+  sample_size: 20
+  seed: 20261130
+  candidate_counts: [1, 4, 8, 16]
+  sample_chars: 80
+  exec_seconds: 20
+  eval_workers: 4

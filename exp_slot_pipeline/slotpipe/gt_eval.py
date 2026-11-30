@@ -110,3 +110,57 @@ def evaluate(path, gold, pred, links, seconds):
         for label, p, g in (("table", pt, gt), ("column", pc, gc)):
             result[label] = dict(prf(p, g), pred=sorted(p), gold=sorted(g))
     return result
+
+
+def evaluate_many(path, gold, predictions, seconds):
+    """同一道题只执行一次 gold，并按现有口径评测多条候选 SQL。"""
+    uri = Path(path).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=seconds)) as con:
+        con.execute("PRAGMA query_only = ON").close()
+
+        def read(sql, run):
+            tables, cols = set(), set()
+
+            def auth(action, table, col, db, trigger):
+                if action == sqlite3.SQLITE_READ and table:
+                    tables.add(table.casefold())
+                    if col:
+                        cols.add((table.casefold(), col.casefold()))
+                return sqlite3.SQLITE_OK
+
+            con.set_authorizer(auth)
+            end = time.monotonic() + seconds
+            con.set_progress_handler(lambda: int(time.monotonic() >= end), 1000)
+            rows, error = None, None
+            try:
+                con.execute("EXPLAIN " + sql).close()
+                if run:
+                    rows = Counter(con.execute(sql))
+            except sqlite3.Error as exc:
+                error = str(exc)
+            return tables, cols, rows, error
+
+        gt, gc, gold_rows, gold_error = read(gold, True)
+        results = []
+        for pred in predictions:
+            result = {"ex": 0}
+            if gold_error:
+                result["gold_error"] = gold_error
+            if pred:
+                pt, pc, pred_rows, pred_error = read(pred, True)
+                if pred_error:
+                    result["pred_error"] = pred_error
+                result["ex"] = int(
+                    gold_rows is not None and pred_rows is not None and pred_rows == gold_rows
+                )
+            else:
+                pt, pc = set(), set()
+            for label, predicted, expected in (
+                    ("table", pt, gt), ("column", pc, gc)):
+                result[label] = dict(
+                    prf(predicted, expected),
+                    pred=sorted(predicted),
+                    gold=sorted(expected),
+                )
+            results.append(result)
+    return results

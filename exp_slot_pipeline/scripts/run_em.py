@@ -77,7 +77,7 @@ def _usage_tokens(usage: dict | None) -> tuple[int, int]:
 
 def _tokens(calls: list[dict]) -> dict:
     """Token totals per client; checklist/SQL use the LLM, other stages use JEV."""
-    llm_stages = {"requirements", "sql"}
+    llm_stages = {"requirements", "requirement_expansion", "sql"}
     buckets = {"jev": [0, 0], "llm": [0, 0]}
     for call in calls:
         kind = "llm" if call.get("stage") in llm_stages else "jev"
@@ -146,6 +146,9 @@ def main() -> int:
     round_diagnostics: dict[int, Counter] = {}
     execution_score_total = execution_score_count = 0
     no_valid_sql = no_normal_result = execution_rescued = 0
+    expansion_attempts = expansion_failures = requirements_added = 0
+    expansion_questions = questions_with_additions = 0
+    initial_requirements_total = final_requirements_total = 0
     execution_enabled = bool((cfg["em"].get("execution_check") or {}).get("enabled", False))
     with (out / "records.jsonl").open("x", encoding="utf-8") as fh, ProcessPoolExecutor(1) as pool:
         for index, item in enumerate(questions):
@@ -161,8 +164,11 @@ def main() -> int:
             except Exception as exc:  # noqa: BLE001 - keep the batch alive
                 record.update(status="failed", error=f"{type(exc).__name__}: {exc}")
             record["inference_seconds"] = round(time.perf_counter() - inference_started, 2)
+            initial_requirements_total += len(record.get("initial_requirements") or [])
+            final_requirements_total += len(record.get("requirements") or [])
             db_path = Path(cfg["databases_dir"]) / item["db_id"] / (item["db_id"] + ".sqlite")
             seconds = float(cfg["eval"]["exec_seconds"])
+            question_expanded = question_added = False
             for row in record["iterations"]:
                 rounds_total += 1
                 round_stats = round_diagnostics.setdefault(row["k"], Counter())
@@ -185,6 +191,19 @@ def main() -> int:
                 if row.get("execution_score") is not None:
                     execution_score_total += float(row["execution_score"])
                     execution_score_count += 1
+                expansion = row.get("requirement_expansion") or {}
+                if expansion.get("triggered"):
+                    expansion_attempts += 1
+                    question_expanded = True
+                    if not expansion.get("ok"):
+                        expansion_failures += 1
+                added_count = len(row.get("requirements_added") or [])
+                if added_count:
+                    requirements_added += added_count
+                    question_added = True
+                    round_stats["requirements_added"] += added_count
+            expansion_questions += int(question_expanded)
+            questions_with_additions += int(question_added)
             valid_sequence = [row for row in record["iterations"]
                               if row.get("valid") and row.get("sql")]
             for previous, current in zip(valid_sequence, valid_sequence[1:]):
@@ -304,6 +323,24 @@ def main() -> int:
                 ),
                 "rescued_questions": execution_rescued,
                 "questions_without_normal_result": no_normal_result,
+            },
+            "requirement_expansion": {
+                "enabled": bool(
+                    (cfg["em"].get("requirement_expansion") or {}).get("enabled", False)
+                ),
+                "attempts": expansion_attempts,
+                "questions_triggered": expansion_questions,
+                "failures": expansion_failures,
+                "requirements_added": requirements_added,
+                "questions_with_additions": questions_with_additions,
+                "initial_mean": (
+                    round(initial_requirements_total / len(questions), 4)
+                    if questions else None
+                ),
+                "final_mean": (
+                    round(final_requirements_total / len(questions), 4)
+                    if questions else None
+                ),
             },
         },
         "debug": bool(args.debug),

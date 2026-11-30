@@ -4,9 +4,11 @@ Rounds:
 
 * **E0** - batched ``noul`` questions pick a wide table/column set (threshold
   0.3, recall first); the table set is then closed over the schema graph.
-* **checklist** - the requirement list is written *before* any SQL and frozen.
+* **checklist** - the initial requirement list is written before any SQL.
 * **M step** - the model gets every column of the allowed tables, the frozen
-  checklist and the previous feedback, and returns one SQLite SELECT.
+  checklist and the previous feedback, and returns one SQLite SELECT.  When
+  the previous E step covered every current requirement, v1.2 first lets the
+  model add missing requirements without showing it the previous SQL.
 * **E step** - JEV scores column responsibility (cached, query independent) and
   requirement coverage plus one global fit question.
 * **update** - columns move with hysteresis (unused columns need
@@ -20,6 +22,7 @@ iteration instead of trusting the last one.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import sqlglot
@@ -31,8 +34,9 @@ from .gt_eval import check_prediction
 from .llm import chat_usage, extract_json, jev_call
 from .relevance import predict as relevance_predict
 
-__all__ = ["parse_sql", "inspect", "normalized", "requirements", "write_sql",
-           "estep", "update_sets", "run_question"]
+__all__ = ["parse_sql", "inspect", "normalized", "requirements",
+           "expand_requirements", "write_sql", "estep", "update_sets",
+           "run_question"]
 
 
 # ---------------------------------------------------------------------------
@@ -127,7 +131,7 @@ def normalized(tree) -> str:
 # ---------------------------------------------------------------------------
 def requirements(question: str, evidence: str, cfg: dict, llm=chat_usage,
                  trace: list | None = None) -> dict:
-    """Frozen checklist, written before any SQL exists (no self-serving list)."""
+    """Initial checklist, written before any SQL exists."""
     limit = int(cfg["em"]["max_requirements"])
     prompt = (
         "You are given a question over a relational database and optional evidence.\n"
@@ -168,10 +172,102 @@ def requirements(question: str, evidence: str, cfg: dict, llm=chat_usage,
         return {"ok": False, "requirements": [], "error": str(exc), "usage": usage}
 
 
+def _requirement_words(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]+", str(text).casefold()))
+
+
+def _same_requirement(left: str, right: str) -> bool:
+    a, b = _requirement_words(left), _requirement_words(right)
+    if not a or not b:
+        return str(left).strip().casefold() == str(right).strip().casefold()
+    return a == b or len(a & b) / len(a | b) >= 0.8
+
+
+def _requirement_signature(reqs: list[dict]) -> tuple[str, ...]:
+    return tuple(" ".join(sorted(_requirement_words(item.get("text") or "")))
+                 for item in reqs)
+
+
+def _next_requirement_id(reqs: list[dict]) -> str:
+    numbers = []
+    for item in reqs:
+        match = re.fullmatch(r"r(\d+)", str(item.get("id") or ""), re.IGNORECASE)
+        if match:
+            numbers.append(int(match.group(1)))
+    return f"r{max(numbers, default=len(reqs)) + 1}"
+
+
+def expand_requirements(question: str, evidence: str, current: list[dict],
+                        previous_evaluation: dict, cfg: dict, llm=chat_usage,
+                        trace: list | None = None) -> dict:
+    """Let the M-step LLM add requirements without exposing the previous SQL."""
+    expansion = cfg["em"]["requirement_expansion"]
+    limit = int(expansion["max_requirements"])
+    checklist = json.dumps(current, ensure_ascii=False, separators=(",", ":"))
+    execution = previous_evaluation.get("execution_check") or {}
+    signals = {
+        "all_current_requirements_satisfied": True,
+        "global_fit": previous_evaluation.get("global_fit"),
+        "execution_status": execution.get("status"),
+        "execution_row_count": execution.get("row_count"),
+        "execution_score": previous_evaluation.get("execution_score"),
+    }
+    prompt = (
+        "Re-evaluate whether the requirement checklist for this database question is complete.\n"
+        "The previous E step judged every current requirement satisfied. The previous SQL is "
+        "intentionally hidden; reason only from the question, evidence, and current checklist.\n\n"
+        f"QUESTION:\n{question}\n\nEVIDENCE:\n{evidence or '(none)'}\n\n"
+        f"CURRENT REQUIREMENTS:\n{checklist}\n\n"
+        f"PREVIOUS E-STEP SIGNALS (NO SQL):\n"
+        f"{json.dumps(signals, ensure_ascii=False, separators=(',', ':'))}\n\n"
+        f"Rules:\n- return at most {limit} requirements in total;\n"
+        "- preserve every current requirement exactly; never remove, rewrite, merge, or reorder it;\n"
+        "- append only atomic requirements that are genuinely required by the question or evidence "
+        "but missing from the current checklist;\n"
+        "- do not infer requirements from any previous query; it is not available;\n"
+        "- do not invent filters, joins, grouping, ordering, limits, or calculations;\n"
+        "- English only.\n\n"
+        'Return only JSON: {"requirements": [{"id": "r1", "text": "...", '
+        '"kind": "filter|measure|group|sort|join|limit"}]}'
+    )
+    answer, usage = llm(prompt, cfg)
+    if trace is not None:
+        trace.append({"stage": "requirement_expansion", "prompt": prompt,
+                      "answer": answer, "usage": usage})
+    if not answer:
+        return {"ok": False, "requirements": list(current), "added": [],
+                "error": "empty model output", "usage": usage}
+    try:
+        proposed = extract_json(answer).get("requirements")
+        if not isinstance(proposed, list):
+            raise ValueError("missing requirements list")
+        merged = [dict(item) for item in current]
+        added = []
+        for item in proposed:
+            text = str((item or {}).get("text") or "").strip()
+            if not text or any(_same_requirement(text, old["text"]) for old in merged):
+                continue
+            if len(merged) >= limit:
+                break
+            requirement = {
+                "id": _next_requirement_id(merged),
+                "text": text,
+                "kind": str((item or {}).get("kind") or "other"),
+            }
+            merged.append(requirement)
+            added.append(requirement)
+        return {"ok": True, "requirements": merged, "added": added,
+                "error": None, "usage": usage}
+    except ValueError as exc:
+        return {"ok": False, "requirements": list(current), "added": [],
+                "error": str(exc), "usage": usage}
+
+
 def _feedback_text(feedback: dict | None) -> str:
     if not feedback:
         return ""
-    lines = ["PREVIOUS ATTEMPT (revise it, do not restart):"]
+    lines = [("PREVIOUS ATTEMPT (revise it, do not restart):"
+              if feedback.get("sql") else "PREVIOUS E-STEP FEEDBACK:")]
     if feedback.get("sql"):
         lines.append(str(feedback["sql"]))
     if feedback.get("problems"):
@@ -456,7 +552,11 @@ def run_question(item: dict, summary_db: dict, schema_db: dict, cfg: dict,
     req_trace = [] if debug is not None else None
     plan = requirements(state["question"], state["evidence"], cfg, llm, trace=req_trace)
     reqs = list(plan["requirements"])
+    record["initial_requirements"] = list(reqs)
     record["requirements"] = reqs
+    record["requirement_history"] = [
+        {"stage": "initial", "requirements": list(reqs), "added": list(reqs)}
+    ]
     record["requirements_ok"] = plan["ok"]
     record["calls"].append({"stage": "requirements", "usage": plan.get("usage")})
     if debug is not None:
@@ -465,18 +565,62 @@ def run_question(item: dict, summary_db: dict, schema_db: dict, cfg: dict,
 
     execution_cfg = em.get("execution_check") or {}
     execution_enabled = bool(execution_cfg.get("enabled", False))
+    expansion_cfg = em.get("requirement_expansion") or {}
+    expansion_enabled = bool(expansion_cfg.get("enabled", False))
     db_path = (Path(cfg["databases_dir"]) / item["db_id"]
                / f"{item['db_id']}.sqlite")
-    feedback, previous_sql, stopped = None, None, "max_iterations"
+    feedback, previous_sql, previous_evaluation = None, None, None
+    audited_requirement_sets: set[tuple[str, ...]] = set()
+    stopped = "max_iterations"
     cover = float(em["requirement_cover"])
     for k in range(1, int(em["max_iterations"]) + 1):
+        expansion_trace = [] if debug is not None else None
+        expansion_result = {"triggered": False, "ok": None, "added": [], "error": None}
+        feedback_for_m = feedback
+        if (expansion_enabled and previous_evaluation
+                and previous_evaluation["all_requirements_satisfied"]
+                and _requirement_signature(reqs) not in audited_requirement_sets):
+            audited_signature = _requirement_signature(reqs)
+            expanded = expand_requirements(
+                state["question"], state["evidence"], reqs, previous_evaluation,
+                cfg, llm, trace=expansion_trace,
+            )
+            record["calls"].append({
+                "stage": "requirement_expansion",
+                "round": k,
+                "usage": expanded.get("usage"),
+            })
+            reqs = list(expanded["requirements"])
+            audited_requirement_sets.add(audited_signature)
+            expansion_result = {
+                "triggered": True,
+                "ok": expanded["ok"],
+                "added": list(expanded["added"]),
+                "error": expanded.get("error"),
+            }
+            record["requirements"] = list(reqs)
+            record["requirement_history"].append({
+                "stage": "expansion",
+                "round": k,
+                "ok": expanded["ok"],
+                "added": list(expanded["added"]),
+                "requirements": list(reqs),
+                "error": expanded.get("error"),
+            })
+            # The expansion call and this round's SQL writer must not see the
+            # previous SQL. Other E-step feedback remains available.
+            feedback_for_m = ({key: value for key, value in (feedback or {}).items()
+                               if key != "sql"} or None)
         view = build_view(summary_db, schema_db, tables, int(em["sample_chars"]))
         sql_trace = [] if debug is not None else None
         written = write_sql(view, index, reqs, state["question"], state["evidence"],
-                            feedback, cfg, tables, llm, trace=sql_trace)
+                            feedback_for_m, cfg, tables, llm, trace=sql_trace)
         for usage in written.get("usage") or []:
             record["calls"].append({"stage": "sql", "round": k, "usage": usage})
         row = {"k": k, "valid": written["ok"], "tables": tables,
+               "requirements": list(reqs),
+               "requirements_added": list(expansion_result["added"]),
+               "requirement_expansion": expansion_result,
                "allowed_columns": sorted(_label(x) for x in current)}
         if not written["ok"]:
             row.update(sql=None, problems=[written["error"]], calls=[])
@@ -485,8 +629,12 @@ def run_question(item: dict, summary_db: dict, schema_db: dict, cfg: dict,
                 debug.setdefault("rounds", []).append({
                     "k": k, "valid": False, "problems": [written["error"]],
                     "llm": sql_trace, "requirements": reqs,
+                    "requirement_expansion": {
+                        **expansion_result, "trace": expansion_trace,
+                    },
                     "allowed_columns": row["allowed_columns"]})
             feedback = {"sql": None, "problems": [written["error"]]}
+            previous_evaluation = None
             continue
 
         sql = written["sql"]
@@ -530,7 +678,8 @@ def run_question(item: dict, summary_db: dict, schema_db: dict, cfg: dict,
         record["iterations"].append(row)
 
         unchanged = (sql == previous_sql and next_columns == current
-                     and next_tables == tables)
+                     and next_tables == tables
+                     and not expansion_result["added"])
         previous_sql = sql
         feedback = {
             "sql": sql,
@@ -541,10 +690,20 @@ def run_question(item: dict, summary_db: dict, schema_db: dict, cfg: dict,
             "disconnected": closed["disconnected"],
             "execution_check": execution_check,
         }
+        previous_evaluation = {
+            "all_requirements_satisfied": coverage == 1.0,
+            "coverage": coverage,
+            "global_fit": judged["global_fit"],
+            "execution_check": execution_check,
+            "execution_score": judged["execution_score"],
+        }
         if debug is not None:
             debug.setdefault("rounds", []).append({
                 "k": k, "valid": True, "llm": sql_trace, "jev": jev_trace,
                 "requirements": reqs,
+                "requirement_expansion": {
+                    **expansion_result, "trace": expansion_trace,
+                },
                 "allowed_columns": row["allowed_columns"],
                 "used_columns": row["used_columns"],
                 "set_changes": row["set_changes"],
@@ -552,7 +711,13 @@ def run_question(item: dict, summary_db: dict, schema_db: dict, cfg: dict,
                 "execution_score": judged["execution_score"],
                 "feedback": feedback})
         current, tables = next_columns, next_tables
-        if unchanged:
+        needs_requirement_audit = (
+            expansion_enabled
+            and coverage == 1.0
+            and _requirement_signature(reqs) not in audited_requirement_sets
+            and k < int(em["max_iterations"])
+        )
+        if unchanged and not needs_requirement_audit:
             stopped = "fixed_point"
             break
         execution_ready = (
@@ -563,13 +728,14 @@ def run_question(item: dict, summary_db: dict, schema_db: dict, cfg: dict,
                 >= float(execution_cfg.get("score_threshold", 0.5))
             )
         )
-        if (execution_ready
+        if (not needs_requirement_audit
+                and execution_ready
                 and judged["global_fit"] >= float(em["global_fit"])
                 and (coverage is None or coverage == 1.0)):
             stopped = "global_fit"
             break
 
-    record.update(status="ok", stopped=stopped, requirements=reqs,
+    record.update(status="ok", stopped=stopped, requirements=list(reqs),
                   best=_pick(record["iterations"]))
     return record
 
