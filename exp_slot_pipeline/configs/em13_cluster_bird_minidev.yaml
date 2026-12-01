@@ -1,0 +1,73 @@
+# EM v1.3: adaptive multi-candidate result clustering and posterior feedback.
+dataset: BIRD
+split: minidev
+db_summary_path: exp_db_summary/outputs/db_summary/bird_minidev.json
+schema_path: exp_db_summary/outputs/schema/bird_minidev.json
+questions_path: BIRD/MINIDEV/mini_dev_sqlite.json
+databases_dir: BIRD/MINIDEV/dev_databases
+output_dir: outputs/runs/em13_cluster_bird_minidev
+
+template_llm:
+  model_env: OPENAI_API_MODEL
+  base_url_env: OPENAI_API_BASE
+  api_key_env: OPENAI_API_KEY
+  temperature: 0.7
+  max_tokens: 12000
+  thinking: disabled
+  timeout: 240
+
+jev:
+  model: typesafe-ai/jev
+  endpoint_env: JEV_API_BASE
+  api_key_env: AI_GATEWAY_API_KEY
+  timeout: 90
+  retries: 2
+
+relevance:
+  include_slot_ast: false
+  bidirectional: false
+  table_threshold: 0.3
+  column_threshold: 0.3
+  sample_chars: 80
+
+em:
+  max_iterations: 3
+  init:
+    table_threshold: 0.3
+    column_threshold: 0.3
+  max_requirements: 6
+  max_bridges: 4
+  sample_chars: 80
+  requirement_expansion:
+    enabled: false
+
+em_cluster:
+  max_iterations: 3
+  initial_candidates: 4
+  max_candidates: 8
+  execution_seconds: 20
+  result_preview_rows: 5
+  responsibility_temperature: 0.7
+  epsilon: 0.01
+  escalate:
+    top_responsibility: 0.65
+    entropy: 0.65
+    result_alignment: 0.75
+    requirement_expectation: 0.60
+  feedback:
+    preserve: 0.70
+    avoid: 0.20
+  schema_update:
+    add_column: 0.20
+    drop_column: 0.05
+    drop_table: 0.10
+  stop:
+    consecutive_rounds: 2
+    top_responsibility: 0.65
+    entropy: 0.65
+    result_alignment: 0.80
+    sql_global_fit: 0.80
+    requirement_expectation: 0.70
+
+eval:
+  exec_seconds: 20
