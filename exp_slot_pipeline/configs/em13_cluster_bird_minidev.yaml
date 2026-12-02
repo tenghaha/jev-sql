@@ -25,7 +25,7 @@ jev:
 
 relevance:
   include_slot_ast: false
-  bidirectional: false
+  bidirectional: true
   table_threshold: 0.3
   column_threshold: 0.3
   sample_chars: 80

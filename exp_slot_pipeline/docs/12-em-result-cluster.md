@@ -7,6 +7,8 @@ v1.3 保留“LLM 生成 + JEV 评价”的基本结构，但不再让 E 步只�
 需求清单在首轮前生成并冻结。gold SQL 只用于推理结束后的 EX 和 schema linking，不进入任何 prompt、
 JEV state、聚类或反馈。
 
+E0 复用[正逆双向提问](07-relevance-bidir.md)：每张表、每个候选列各回答一道“可能相关”和一道“完全无关”的 `noul`，表和列阈值均放宽为 `0.3`。只有 `forward < 0.3` 且 `reverse >= 0.3` 时剔除；判断不一致或任一方向仍表示可能相关时保留。
+
 ## 1 每轮流程
 
 ```text
@@ -208,7 +210,7 @@ conda run -n znws python exp_slot_pipeline/scripts/run_em_cluster.py `
 
 ## 9 固定 20 题初步验证
 
-使用[多候选实验](11-multicandidate-one-shot.md)的同一组 20 个 qid 做限量验证：
+以下结果来自切换双向 E0 之前的单向 `0.3` 版本，仅保留为历史诊断，不能直接代表当前“双向 `0.3`”配置。该实验使用[多候选实验](11-multicandidate-one-shot.md)的同一组 20 个 qid：
 
 `outputs/runs/em13_cluster_bird_minidev/20261130_194808_798704/`
 

@@ -9,7 +9,7 @@ from slotpipe.candidate_features import (
     feedback_groups,
     project_responsibility,
 )
-from slotpipe.em_cluster_loop import generate_candidates, run_question
+from slotpipe.em_cluster_loop import _init_cfg, generate_candidates, run_question
 from slotpipe.result_cluster import (
     calculate_responsibilities,
     cluster_candidates,
@@ -162,6 +162,26 @@ class CandidateFeatureTest(unittest.TestCase):
 
 
 class ClusterLoopTest(unittest.TestCase):
+    def test_init_cfg_forces_bidirectional_wide_recall(self):
+        cfg = {
+            "relevance": {
+                "bidirectional": False,
+                "table_threshold": 0.5,
+                "column_threshold": 0.5,
+            },
+            "em": {
+                "init": {
+                    "table_threshold": 0.3,
+                    "column_threshold": 0.3,
+                },
+            },
+        }
+        relevance = _init_cfg(cfg)["relevance"]
+        self.assertTrue(relevance["bidirectional"])
+        self.assertEqual(relevance["table_threshold"], 0.3)
+        self.assertEqual(relevance["column_threshold"], 0.3)
+        self.assertFalse(relevance["include_slot_ast"])
+
     def test_scalar_subquery_warning_is_left_to_sqlite(self):
         def fake_llm(prompt, cfg):
             return (

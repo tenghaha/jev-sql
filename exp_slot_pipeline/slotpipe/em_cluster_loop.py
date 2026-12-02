@@ -42,7 +42,7 @@ def _init_cfg(cfg: dict) -> dict:
     relevance.update({
         "table_threshold": init["table_threshold"],
         "column_threshold": init["column_threshold"],
-        "bidirectional": False,
+        "bidirectional": True,
         "include_slot_ast": False,
     })
     return {**cfg, "relevance": relevance}

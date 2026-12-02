@@ -4,7 +4,7 @@ EM 式 SQL 生成实验：`scripts/run_em.py`。单库配置 `configs/em_minidev
 
 完整 schema 的一次性多候选实验使用 `scripts/run_multicandidate.py`，分别让同一模型返回 1/4/8/16 条 SQL，并逐候选评测成本、schema linking 与 EX，见[多候选实验](docs/11-multicandidate-one-shot.md)。
 
-EM v1.3 使用 `scripts/run_em_cluster.py`：M 步一次生成 4 条候选，并在责任不集中时升到 8 条；确定性执行结果先聚类，JEV 再分开评价结果类和每条 SQL，最终把责任投影到 SQL 决策并反馈下一轮。独立配置为 `configs/em13_cluster_bird_minidev.yaml`，见[结果聚类与责任反馈](docs/12-em-result-cluster.md)。
+EM v1.3 使用 `scripts/run_em_cluster.py`：E0 复用表/列正逆双向提问并把阈值放宽到 `0.3`；M 步一次生成 4 条候选，并在责任不集中时升到 8 条；确定性执行结果先聚类，JEV 再分开评价结果类和每条 SQL，最终把责任投影到 SQL 决策并反馈下一轮。独立配置为 `configs/em13_cluster_bird_minidev.yaml`，见[结果聚类与责任反馈](docs/12-em-result-cluster.md)和[完整 Pipeline 通俗详解](docs/13-em-v1.3-pipeline-explained.md)。
 
 直接运行 `scripts/run_gt.py` 默认使用 `configs/gt_relevance_bidir_minidev.yaml`：以原问题和 evidence 为题目上下文，每张表、每个候选列各答一正一逆两道 `noul`，只有逆向判无关且正向判不适用时才剔除。无 AST 单问基线为 `configs/gt_relevance_no_ast_minidev.yaml`，带匿名 AST 的对照为 `configs/gt_relevance_minidev.yaml`。均只评测表/列 P、R、F1 和列 SRR。见[双向提问协议与复现命令](docs/07-relevance-bidir.md)。
 

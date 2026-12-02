@@ -17,6 +17,17 @@ keep = forward >= threshold or reverse < threshold
 
 两阶段各自仍只发一次批量请求，原子问题数翻倍（表级 `2 × 表数`，列级 `2 × 入选列数`），共享 state 不重复。列候选仍来自本组 Stage 1 选中的表。`records.jsonl` 的 `scores` 逐候选记录 `forward`、`reverse`、`kept`，用于区分「正向低但逆向也低」与「两向一致判负」两类情况。
 
+## EM v1.3 中的复用
+
+EM v1.3 的 E0 复用相同的表/列正逆双向规则，但为了进一步提高初始 schema 召回，把表和列阈值都从本实验的 `0.5` 放宽为 `0.3`：
+
+```text
+keep = forward >= 0.3 or reverse < 0.3
+drop = forward < 0.3 and reverse >= 0.3
+```
+
+也就是说，只有正向分低于 `0.3`、同时逆向分达到 `0.3` 时才剔除；任一方向仍表示可能相关或判断不一致时均保留。`gt_relevance_bidir_minidev.yaml` 作为原始双向基线仍使用 `0.5`，EM v1.3 的 `0.3` 是独立配置，不改变该基线结果。
+
 从仓库根目录限量复现：
 
 ```powershell
