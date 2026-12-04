@@ -42,7 +42,7 @@ em:
     enabled: false
 
 em_cluster:
-  max_iterations: 3
+  max_iterations: 5
   initial_candidates: 4
   max_candidates: 8
   execution_seconds: 20
