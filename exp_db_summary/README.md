@@ -2,7 +2,7 @@
 
 理解阶段的第一步，一次遍历产出两份 JSON：
 
-1. **压缩视图**：每库的**表级卡片 + 外键连通图**，让下游模型大致知道"有哪些表、每张表是什么、
+1. **压缩视图**：每库的**表级卡片 + 连接图**，让下游模型大致知道"有哪些表、每张表是什么、
    表之间怎么连"，**不提供整表的列清单**（省 token）。每张表的一句话摘要由 **LLM 生成**
    （`deepseek-flash`，1,084 表全部 `summary_source: "llm"`，0 回退），平均 ~93 字符/表。
 2. **全量 schema**：每个库的**列级** schema（列名/类型/样例/date_format/主键/邻接表），格式与
@@ -12,13 +12,15 @@
 
 ## 产物
 
+以下规模为历史基线，未计入推导边。新图见[连接规则](docs/01-db-summary.md#shared-key)。
+
 压缩视图（`outputs/db_summary/`）：
 
 | 文件 | 内容 | 规模 |
 |---|---|---|
 | `bird_dev.json` | 11 库 / 75 表 / 104 条外键边 | 0.09 MB |
 | `bird_train.json` | 69 库 / 522 表 / 552 条边 | 0.55 MB |
-| `bird_minidev.json` | 11 库 / 75 表 / 104 条边 | 0.09 MB |
+| `bird_minidev.json` | 11 库 / 75 表 / 108 条边 | 0.09 MB |
 | `spider2_lite_local.json` | 30 库 / 412 表 / 171 条边 | 0.31 MB |
 
 摘要（LLM）平均 **~93 字符/表**（dev 全库合计 6,780 字符 ≈ 1.9k tokens）。
@@ -38,6 +40,14 @@ LLM 账：1,084 张表，**1,009 次真实调用**（MINIDEV 的 75 表直接复
 与仓库已有的 `outputs/schema/minidev_schema.json` 对比：798 列的集合、`type`、`date_format`、
 `primary_key` **完全一致**；`sample` 有 34 列（4.3%）不同（超长值截断到 120 字符 + 索引扫描顺序），
 `adjacent_tables` 有 8 张表不同（BIRD `tables.json` 与 SQLite 实际声明不一致）。
+
+## MiniDev 推导边版本
+
+在仓库根目录执行以下命令。新摘要和列级 schema 分别写入 `exp_db_summary/outputs/shared_key/db_summary/` 和 `exp_db_summary/outputs/shared_key/schema/`，原有流水线配置仍指向基线。
+
+```powershell
+conda run -n znws python exp_db_summary/scripts/build_db_summary.py --config exp_db_summary/configs/bird_minidev_shared_key.yaml
+```
 
 ## 一条命令
 
@@ -70,8 +80,6 @@ python -u scripts\build_db_summary.py --config configs\bird_dev.yaml --summarize
  "summary_chars": 66, "summary_source": "template"}
 ```
 
-连通图（同一 JSON 的 `graph` 字段）：
-
 一份 schema 条目：
 
 ```json
@@ -81,20 +89,22 @@ python -u scripts\build_db_summary.py --config configs\bird_dev.yaml --summarize
   "adjacent_tables": [{"table": "schools", "foreign_keys": [["frpm.CDSCode", "schools.CDSCode"]]}]}]}
 ```
 
-连通图（同一 JSON 的 `graph` 字段）：
+连接图示例（节选三张表）：
 
 ```json
-{"nodes": ["transactions_1k","customers","gasstations","products","yearmonth"],
- "edge_source": "declared+profiled",
+{"nodes": ["transactions_1k", "customers", "yearmonth"],
+ "edge_source": "declared+profiled+shared_key",
  "edges": [{"from":"yearmonth","to":"customers","pairs":[["CustomerID","CustomerID"]],
             "source":"declared"},
            {"from":"transactions_1k","to":"customers","pairs":[["CustomerID","CustomerID"]],
             "source":"profiled","rule":"same_name","key":"primary_key",
-            "containment":1.0,"sampled":200}],
- "edge_stats": {"declared": 1, "profiled": 3},
- "adjacency": {...}, "degree": {...},
- "components": [["customers","gasstations","products","transactions_1k","yearmonth"]],
- "isolated": []}
+            "containment":1.0,"sampled":200},
+           {"from":"transactions_1k","to":"yearmonth","pairs":[["CustomerID","CustomerID"]],
+            "source":"shared_key","via":{"table":"customers","columns":["CustomerID"]}}],
+ "edge_stats": {"declared": 1, "profiled": 1, "shared_key": 1},
+ "adjacency": {"transactions_1k":["customers","yearmonth"],
+               "customers":["transactions_1k","yearmonth"],
+               "yearmonth":["customers","transactions_1k"]}}
 ```
 
 ## 目录
@@ -118,7 +128,7 @@ outputs/        db_summary/*.json（压缩视图）· schema/*.json（全量 sch
   与 `template`（确定性回退）。两者产物 schema 相同，只有 `summary_source` 不同。
   一句话摘要不是推理任务，请求体里带 `"thinking": {"type": "disabled"}`（`llm_thinking`）关掉推理；
   模型仍由 `.env` 决定。`llm_max_tokens=600` 与"空回答 2× 重试"保留作兜底。
-- 连通图 = **声明的外键 + 从数据探查的边**（`edge_source: "declared+profiled"`）。探查规则见
+- 连接图包含声明外键、探查边和共同引用同一键的候选边（`shared_key`）。探查规则见
   `dbprofile/fkprofile.py`：父列必须是键（单列主键/唯一索引；DDL 没有就用 `COUNT = COUNT(DISTINCT)`
   证明，并要求表 ≥100 行、列名像键）、子列名要有证据（同名 ≥6 字符 / 后缀 ≥4 字符且父列像键 /
   `<表名>_id`）、抽样 200 个值里 ≥90% 必须落在父列里；已声明外键的列不再补边。

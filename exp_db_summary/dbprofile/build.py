@@ -75,7 +75,7 @@ def build_all(cfg: dict, only_db: str | None = None,
     entries = []
     schema_databases = []
     total_tables = total_edges = total_isolated = total_components = 0
-    total_declared = total_profiled = 0
+    total_declared = total_profiled = total_shared = 0
     databases_without_edges = 0
     total_chars = 0
     llm_calls = 0
@@ -111,12 +111,13 @@ def build_all(cfg: dict, only_db: str | None = None,
             total_chars += len(summary)
 
         graph = build_graph(tables, {p["name"]: p["fk_out"] for p in profiles},
-                            profiled["edges"])
+                            profiled["edges"], shared_keys=cfg.get("shared_keys", True))
         graph["fk_profile"] = profiled["stats"]
         total_tables += len(tables)
         total_edges += len(graph["edges"])
         total_declared += graph["edge_stats"]["declared"]
         total_profiled += graph["edge_stats"]["profiled"]
+        total_shared += graph["edge_stats"]["shared_key"]
         databases_without_edges += 0 if graph["edges"] else 1
         total_isolated += len(graph["isolated"])
         total_components += len(graph["components"])
@@ -134,7 +135,7 @@ def build_all(cfg: dict, only_db: str | None = None,
         print(f"[db] {db_id:32s} tables={len(tables):3d} "
               f"edges={len(graph['edges']):3d} "
               f"(declared={graph['edge_stats']['declared']:3d} "
-              f"profiled={graph['edge_stats']['profiled']:3d}) "
+              f"profiled={graph['edge_stats']['profiled']:3d} shared_key={graph['edge_stats']['shared_key']:3d}) "
               f"isolated={len(graph['isolated']):2d} llm={llm_here:2d}", flush=True)
 
     if cache:
@@ -152,6 +153,7 @@ def build_all(cfg: dict, only_db: str | None = None,
             "edges": total_edges,
             "edges_declared": total_declared,
             "edges_profiled": total_profiled,
+            "edges_shared_key": total_shared,
             "isolated_tables": total_isolated,
             "components": total_components,
             "databases_without_edges": databases_without_edges,

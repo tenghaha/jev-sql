@@ -108,27 +108,40 @@ Rules:
 Return only the sentence.
 ```
 
-## 4. 连通图（声明外键 + 数据探查）
+## 4. 连接图（声明外键、数据探查和共同引用）
 
 - **节点**：该库所有表。
-- **边**：`{"from", "to", "pairs": [[from_col, to_col]], "source": ...}`，`source` 有两种：
+- **边**：`{"from", "to", "pairs": [[from_col, to_col]], "source": ...}`，`source` 有三种：
   - `declared`：来自 `PRAGMA foreign_key_list`（DDL 声明的外键，带 `on_delete/on_update`）；
-  - `profiled`：DDL 没声明、但**数据证明存在**的连接，见 §4.1。
+  - `profiled`：根据列名、唯一性和抽样值推测的连接，见 §4.1。
+  - `shared_key`：两张表共同引用同一个键时生成的连接候选。
 - **无向视图**：`adjacency`、`degree`、`components`（并查集，按大小降序）、`isolated`。
 
 ```json
-{"nodes": ["transactions_1k", "customers", "gasstations", "products", "yearmonth"],
- "edge_source": "declared+profiled",
- "edges": [{"from": "yearmonth", "to": "customers", "pairs": [["CustomerID", "CustomerID"]],
-            "source": "declared"},
-           {"from": "transactions_1k", "to": "customers", "pairs": [["CustomerID", "CustomerID"]],
-            "source": "profiled", "rule": "same_name", "key": "primary_key",
-            "containment": 1.0, "sampled": 200}],
- "edge_stats": {"declared": 1, "profiled": 3},
- "adjacency": {"transactions_1k": ["customers", "gasstations", "products"], "...": []},
- "components": [["customers", "gasstations", "products", "transactions_1k", "yearmonth"]],
- "isolated": []}
+{"nodes": ["transactions_1k", "customers", "yearmonth"],
+ "edge_source": "declared+profiled+shared_key",
+ "edges": [{"from":"yearmonth","to":"customers","pairs":[["CustomerID","CustomerID"]],
+            "source":"declared"},
+           {"from":"transactions_1k","to":"customers","pairs":[["CustomerID","CustomerID"]],
+            "source":"profiled","rule":"same_name","key":"primary_key",
+            "containment":1.0,"sampled":200},
+           {"from":"transactions_1k","to":"yearmonth","pairs":[["CustomerID","CustomerID"]],
+            "source":"shared_key","via":{"table":"customers","columns":["CustomerID"]}}],
+ "edge_stats": {"declared": 1, "profiled": 1, "shared_key": 1},
+ "adjacency": {"transactions_1k":["customers","yearmonth"],
+               "customers":["transactions_1k","yearmonth"],
+               "yearmonth":["customers","transactions_1k"]}}
 ```
+
+<a id="shared-key"></a>
+### 共同引用同一个键
+
+若 $A.a \to C.c$ 且 $B.b \to C.c$，则加入候选 $A.a = B.b$。例如交易和月度消费都按客户编号记录，可直接比较两表的客户编号。`via` 保存共同引用的表和列，生成 SQL 时无需因此加入中间表。
+
+- 只从原始 `declared` 和 `profiled` 边推导一轮，不读取 gold SQL。跳过自引用和同表组合。复合键必须完整匹配，按父列名对齐，所有列对一起使用。
+- 同一连接条件正反向只补一次。表间已有其他连接条件时仍保留新候选。例如 `votes.PostId = posts.Id` 关联帖子，`votes.UserId = posts.OwnerUserId` 关联用户，两种条件应按问题选择。共同引用可能产生多对多匹配，直接使用可能放大计数。
+- 新边追加到 `graph.edges`，更新邻接表和度数，不改变连通分量和孤立表。表卡片的 `fk_out`、`neighbours` 和列级 schema 的 `adjacent_tables` 仍来自声明外键。下游读取 `graph.edges` 即可获得候选，最短路径可能改变。
+- 每库看 `graph.edge_stats.shared_key`，全局看 `stats.edges_shared_key`。下文历史规模未计入推导边。使用 `configs/bird_minidev_shared_key.yaml` 可输出到独立目录，命令见 [README](../README.md)。
 
 ### 4.1 为什么还要"探查"外键
 
@@ -153,7 +166,7 @@ Spider2 的 SQLite 转储甚至**一条主键、一条唯一索引都没有**，
 配置（四个数据集配置文件里都有）：
 
 ```yaml
-profile_fks: true           # 关掉就回到"只用声明外键"
+profile_fks: true           # 只控制数据探查
 fk_sample: 200
 fk_min_containment: 0.9
 fk_min_name: 6
@@ -296,7 +309,8 @@ python -u scripts/build_db_summary.py --config configs\bird_dev.yaml --summarize
 | `llm_thinking` | `enabled` / `disabled`；`disabled` 时请求体带 `"thinking": {"type": "disabled"}` |
 | `llm_concurrency` | 每库并发调用数（默认 6，本次用 12） |
 | `sample_rows` / `sample_values` | 采样行数 / 卡片保留的取值个数 |
-| `profile_fks` | 是否从数据里探查外键（默认 `true`；关掉只保留声明外键） |
+| `profile_fks` | 是否从数据里探查外键（默认 `true`；关闭后仍可从声明外键推导） |
+| `shared_keys` | 默认 `true`，设为 `false` 可关闭推导。两个开关均关闭时仅保留声明外键 |
 | `fk_sample` / `fk_min_containment` | 子列取样值数（200）/ 必须落在父列里的比例（0.9） |
 | `fk_min_name` / `fk_min_suffix` | 同名最短长度（6）/ 后缀最短长度（4） |
 | `fk_data_keys` / `fk_min_key_rows` | DDL 没有键时用数据证明唯一（`true`）/ 数据键的最小表行数（100） |
@@ -305,11 +319,7 @@ python -u scripts/build_db_summary.py --config configs\bird_dev.yaml --summarize
 
 ## 8. 已知限制（都是实测结论，不是猜测）
 
-1. **Spider2.0 本地库大多没有声明外键**：30 个库里有 **20 个** 拉不出任何外键（412 张表里 282 张
-   孤立）。这些库是从 CSV/Postgres dump 生成的，约束没被带上。所以 `PRAGMA` 能给 BIRD 提供完整的
-   连接图，但对 Spider2 local 只能给出"哪些表相邻"的空图。**本阶段不引入列名/类型推断来补边**——
-   那属于后续的 schema linking，且会改变这张图的语义（`edge_source` 现在是 `foreign_key`，
-   一目了然）。
+1. **缺少外键的库仍可能没有边**。数据探查依赖列名和样本，共同引用推导也需要已有边。两张表没有共同引用的键时，这条规则无法发现它们之间的连接。
 2. **行数有上限**（20 万），大表显示为 `rows_capped: true`，精确行数不进入卡片。
 3. **只看表，不含视图**：`sqlite_master` 里 `type='view'` 的对象被跳过。
 4. **摘要由模型生成，不是确定性的**：可复现性靠 `outputs/cache/*/llm_summaries.json`

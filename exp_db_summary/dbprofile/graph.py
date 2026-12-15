@@ -8,7 +8,9 @@ edge came from:
               silent (several BIRD databases declare almost nothing), so the edge
               was derived from unique keys + name evidence + value containment.
 
-Both kinds are reported per edge and counted in ``edge_stats``.  The graph is also
+``shared_key``  two tables reference the same key (a join candidate, not a FK).
+
+All sources are counted in ``edge_stats``.  The graph is also
 reported undirected (adjacency, components, isolated tables) because that is what
 the table-selection / join-planning steps consume: "which tables can be reached
 from this one, and through which keys".
@@ -16,11 +18,55 @@ from this one, and through which keys".
 
 from __future__ import annotations
 
+from itertools import combinations
+
 __all__ = ["build_graph"]
 
 
+def _shared_keys(edges: list[dict]) -> list[dict]:
+    """Group original references by complete parent key, aligning columns by name."""
+    groups = {}
+    seen = set()
+    for edge in edges:
+        child, parent = edge["from"], edge["to"]
+        pairs = edge["pairs"]
+        if child == parent or not pairs or any(not a or not b for a, b in pairs):
+            continue
+        ordered = sorted(pairs, key=lambda p: p[1].casefold())
+        cols = tuple(b.casefold() for _, b in ordered)
+        if len(set(cols)) != len(cols):
+            continue
+        group = groups.setdefault((parent, cols), {})
+        group[(child, tuple(a for a, _ in ordered))] = [b for _, b in ordered]
+        seen.add(_signature(child, parent, pairs))
+
+    candidates = []
+    for (parent, _), refs in groups.items():
+        for (left, a), (right, b) in combinations(sorted(refs), 2):
+            if left == right:
+                continue
+            pairs = [list(p) for p in zip(a, b)]
+            key = _signature(left, right, pairs)
+            if key in seen:
+                continue
+            seen.add(key)
+            candidates.append({"from": left, "to": right, "pairs": pairs,
+                               "source": "shared_key",
+                               "via": {"table": parent, "columns": refs[left, a]}})
+    return candidates
+
+
+def _signature(left, right, pairs):
+    """Compare joins without regard to direction or predicate order."""
+    if left > right:
+        left, right = right, left
+        pairs = [(b, a) for a, b in pairs]
+    return left, right, tuple(sorted((a.casefold(), b.casefold()) for a, b in pairs))
+
+
 def build_graph(tables: list[str], fk_by_table: dict[str, list[dict]],
-                profiled_edges: list[dict] | None = None) -> dict:
+                profiled_edges: list[dict] | None = None, *,
+                shared_keys: bool = True) -> dict:
     nodes = list(tables)
     edges: list[dict] = []
     adj: dict[str, set] = {t: set() for t in nodes}
@@ -55,14 +101,22 @@ def build_graph(tables: list[str], fk_by_table: dict[str, list[dict]],
              "containment": edge.get("containment"),
              "sampled": edge.get("sampled")})
     profiled_added = len(edges) - profiled_before
+    original_count = len(edges)
+    if shared_keys:
+        for edge in _shared_keys(edges):
+            add(edge)
+    shared_added = len(edges) - original_count
+    source = "declared+profiled" if profiled_edges else "foreign_key"
+    if shared_added:
+        source = ("declared+profiled" if profiled_added else "declared") + "+shared_key"
 
     adjacency = {t: sorted(adj[t]) for t in nodes}
     return {
         "nodes": nodes,
-        # ``edge_source`` keeps its old meaning for readers of earlier artifacts
-        "edge_source": "declared+profiled" if profiled_edges else "foreign_key",
+        "edge_source": source,
         "edges": edges,
-        "edge_stats": {"declared": profiled_before, "profiled": profiled_added},
+        "edge_stats": {"declared": profiled_before, "profiled": profiled_added,
+                       "shared_key": shared_added},
         "adjacency": adjacency,
         "degree": {t: len(adj[t]) for t in nodes},
         "components": _components(nodes, adj),
