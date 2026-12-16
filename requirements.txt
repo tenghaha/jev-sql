@@ -1,12 +1,11 @@
-# Python 3.11
-requests==2.34.2
-PyYAML==6.0.2
-python-dotenv==1.2.2
-langchain-openai==1.0.0
-sqlparse==0.5.5
+torch==2.9.1
+transformers==5.27.0
+peft==0.22.0
+accelerate==1.16.0
+apsw==3.55.0.0
+xgrammar==0.2.9
 sqlglot==28.10.1
-
-# Pulled in by langchain-openai; pinned for reproducible LLM calls.
-langchain-core==1.4.8
-openai==2.54.0
-tiktoken==0.13.0
+python-dotenv>=1.0
+networkx>=3.4
+requests>=2.32
+numpy>=1.26

@@ -1,0 +1,1 @@
+{"model":"Qwen/Qwen3-0.6B","prompt":4096,"think":48,"tokens":192,"low":0.05,"tau":0.2,"group":2,"steps":1,"weight":0.2,"mode":"elastic","lr":0.00001,"save":1,"seed":17}

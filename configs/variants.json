@@ -1,0 +1,12 @@
+{
+"A0":{"mode":"free","weight":0},
+"A1":{"mode":"free","weight":0},
+"A2":{"mode":"full","weight":0},
+"A3":{"weight":0},
+"A4":{"binary":true},
+"A5":{},
+"B1":{"skip_review":true},
+"B2":{"all_dims":true},
+"B3":{"mode":"plus"},
+"static":{"mode":"static"}
+}
