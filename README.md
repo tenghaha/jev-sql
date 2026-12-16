@@ -4,6 +4,12 @@ R1 在问题相关的子图上生成 SQL，独立探测后冻结搜索空间，�
 
 ## 环境
 
+[离线数据库摘要生成工具](exp_db_summary/README.md) 保留表卡片、连接图及列级 Schema 生成能力。它是独立工具，R1 默认仍直接读取 SQLite。单库验证可执行以下命令。
+
+```bash
+conda run -n jevft python exp_db_summary/scripts/build_db_summary.py --config exp_db_summary/configs/bird_minidev_shared_key.yaml --db student_club --summarizer template
+```
+
 在 Linux 服务器上的仓库根目录运行。需要 Python 3.11、CUDA 版本的 PyTorch 和与模型匹配的分词器。
 
 ```bash
