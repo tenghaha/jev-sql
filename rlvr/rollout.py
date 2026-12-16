@@ -58,16 +58,21 @@ def draw(model, tok, g, prompt, tables, snap, seed, cfg):
 
     actions, old, hashes, alpha = [], [], [], []
     end = tok.convert_tokens_to_ids("</think>")
+    reason = "length"
     for _ in range(cfg["think"]):
         token, _ = sample()
+        if token == g.stop:
+            reason = "reasoning_eos"
+            break
         if token == end:
             break
-    if ids[-1] != end:
-        ids.append(end)
-    ids.extend(tok.encode("\n<sql>\n", add_special_tokens=False))
+    if reason != "reasoning_eos":
+        if ids[-1] != end:
+            ids.append(end)
+        ids.extend(tok.encode("\n<sql>\n", add_special_tokens=False))
     offset = len(ids)
-    reason = "length"
-    for _ in range(cfg["tokens"] - (len(old))):
+    budget = 0 if reason == "reasoning_eos" else cfg["tokens"] - len(old)
+    for _ in range(budget):
         valid = None
         if m is not None:
             valid, h = g.mask(m)

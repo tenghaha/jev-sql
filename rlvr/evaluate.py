@@ -6,7 +6,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from .data import load, samples
+from .data import load, sample_id, samples
 
 
 def bmk(path, sql, gold, timeout=30):
@@ -44,13 +44,20 @@ if __name__ == "__main__":
     run = load(a.run / "run.json")
     if run["task"] != "infer":
         raise ValueError("inference only")
+    if not 0 < a.limit <= run["count"]:
+        raise ValueError("evaluation limit outside inference run")
     first = passed = total = 0
     for i, x in enumerate(samples(a.root, run["split"], a.limit)):
         batch = load(a.run / f"batch{i}.json")
-        if (batch["qid"], batch["db_id"]) != (x["qid"], x["db_id"]):
+        if (
+            batch["sample_id"] != sample_id(x)
+            or len(batch["group"]) != run["cfg"]["group"]
+        ):
             raise ValueError("identity mismatch")
         values = [bmk(x["path"], r["sql"], x["gold"]) for r in batch["group"]]
         first += values[0]
         passed += any(values)
         total += 1
+    if total != a.limit:
+        raise ValueError("incomplete evaluation split")
     print(dict(n=total, EX=first / total, pass_at_k=passed / total))

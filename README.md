@@ -26,6 +26,8 @@ BIRD 下按 train/train.json、MINIDEV/mini_dev_sqlite.jsonl、dev_20240627/dev.
 
 ## 单卡最小验证
 
+详见 [R1 实现复核](docs/r1-review.md)。新版运行清单校验 Evidence、数据库快照和文法等信息。早期运行记录缺少这些字段，请使用新输出目录。已有 LoRA 检查点可通过 --adapter 加载。
+
 训练与验证分别使用两道 Train 输入和一道 MiniDev 输入。先检查占用并选择有余量的卡。训练默认一轮正式组，两个候选，最多一步。每次新实验使用新目录。
 
 ```bash

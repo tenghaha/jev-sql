@@ -14,7 +14,7 @@ from peft import LoraConfig, PeftModel, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from .api import Client
-from .data import digest, load, samples, schema, snapshot
+from .data import digest, load, sample_id, samples, schema, snapshot
 from .filtering import training
 from .grammar import Grammar
 from .rollout import rollout
@@ -53,12 +53,22 @@ def main():
         cfg["seed"] = a.seed
     if a.tau is not None:
         cfg["tau"] = a.tau
+    if not 0 < cfg["think"] < cfg["tokens"] or not 1 <= cfg["group"] <= 900:
+        p.error("invalid generation budget or overlapping seed ranges")
+    if not 0 <= cfg["tau"] <= 1 or not 0 <= cfg["weight"] <= 0.2:
+        p.error("invalid threshold or semantic weight")
+    if train and cfg["group"] < 2:
+        p.error("GRPO requires at least two samples")
     rank, world = int(os.getenv("RANK", 0)), int(os.getenv("WORLD_SIZE", 1))
     torch.cuda.set_device(int(os.getenv("LOCAL_RANK", 0)))
     if world > 1:
         dist.init_process_group("nccl")
     torch.manual_seed(cfg["seed"])
-    data = list(samples(a.root, "train" if train else a.split, a.limit))
+    data = list(
+        samples(a.root, "train" if train else a.split, a.limit, include_gold=train)
+    )
+    if not data:
+        raise ValueError("empty dataset")
     if train:
         if cfg.get("skip_review", False) != load(a.annotations / "source.json")["skip"]:
             p.error(
@@ -69,9 +79,6 @@ def main():
         if not data:
             raise ValueError("empty train")
         random.Random(cfg["seed"]).shuffle(data)
-    else:
-        for x in data:
-            del x["gold"]
     steps = cfg["steps"] if train and cfg["steps"] else (len(data) + world - 1) // world
     out = a.output
     identity = dict(
@@ -81,7 +88,12 @@ def main():
         variant=a.variant,
         split=a.split,
         model_adapter=str(a.adapter),
-        data=digest([(x["db_id"], x["qid"], x["question"]) for x in data]),
+        data=digest([sample_id(x) for x in data]),
+        count=len(data),
+        grammar=snapshot(Path(__file__).with_name("v1.ebnf")),
+        adapter_hash=snapshot(a.adapter / "adapter_model.safetensors")
+        if a.adapter
+        else None,
         annotations=load(a.annotations / "manifest.json")["checksum"]
         if train
         else None,
@@ -142,21 +154,27 @@ def main():
             break
         x = data[idx % len(data)]
         record = out / f"batch{idx}.json"
-        if record.exists() and not train:
-            continue
         before = time.monotonic()
         # Preserve formal samples across service failures and checkpoint replay.
         pending = record.with_suffix(".pending")
         if record.exists() or pending.exists():
             batch = load(record if record.exists() else pending)
+            if (
+                batch["sample_id"] != sample_id(x)
+                or len(batch["group"]) != cfg["group"]
+            ):
+                raise ValueError("incomplete or mismatched stored group")
             if (batch["qid"], batch["db_id"], batch["snapshot"]) != (
                 x["qid"],
                 x["db_id"],
                 snapshot(x["path"]),
             ):
                 raise ValueError("stored group does not match dataset")
+            if not train:
+                continue
         else:
             batch = rollout(model, tok, g, x, cfg, api, cfg["seed"] + idx * 1000)
+            batch["sample_id"] = sample_id(x)
             if train:
                 partial = record.with_suffix(".partial")
                 partial.write_text(json.dumps(batch))

@@ -15,8 +15,13 @@ def digest(obj):
     return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()
 
 
-@lru_cache(128)
 def snapshot(path):
+    stat = path.stat()
+    return _file_hash(path, stat.st_size, stat.st_mtime_ns)
+
+
+@lru_cache(128)
+def _file_hash(path, size, modified):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
@@ -37,7 +42,15 @@ def append(path, obj):
         print(json.dumps(obj, ensure_ascii=False), file=f)
 
 
-def samples(root, split, limit):
+def sample_id(x):
+    return digest(
+        [x["db_id"], x["qid"], x["question"], x["evidence"], snapshot(x["path"])]
+    )
+
+
+def samples(root, split, limit, *, include_gold=True):
+    if limit <= 0:
+        raise ValueError("limit must be positive")
     folder, stem, sub = {
         "train": ("train", "train", "train_databases"),
         "mini": ("MINIDEV", "mini_dev_sqlite", "dev_databases"),
@@ -50,14 +63,16 @@ def samples(root, split, limit):
     data = load(p) if p.exists() else lines(p.with_suffix(".jsonl"))
     for i, r in enumerate(itertools.islice(data, limit)):
         name = r["db_id"]
-        yield dict(
+        item = dict(
             qid=r.get("question_id", i),
             db_id=name,
             question=r["question"],
             evidence=r.get("evidence") or "",
-            gold=r["SQL"],
             path=base / sub / name / (name + ".sqlite"),
         )
+        if include_gold:
+            item["gold"] = r["SQL"]
+        yield item
 
 
 def connect(path):

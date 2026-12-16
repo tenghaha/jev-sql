@@ -52,6 +52,8 @@ def check(r, x):
 
 
 def prepare(args, data):
+    if not data or len({x["qid"] for x in data}) != len(data):
+        raise ValueError("empty data or duplicate question ID")
     out = args.output
     source = out / "source.json"
     meta = dict(
@@ -82,7 +84,9 @@ def prepare(args, data):
     for i, x in enumerate(data):
         rec = identity(x)
         if i < len(old):
-            if any(old[i][k] != v for k, v in rec.items()):
+            if any(old[i][k] != v for k, v in rec.items()) or (
+                "snapshot" in old[i] and old[i]["snapshot"] != snapshot(x["path"])
+            ):
                 raise ValueError("changed data")
             continue
         q = x["qid"]
@@ -90,34 +94,36 @@ def prepare(args, data):
         try:
             ddl, _ = schema(x["path"])
             rec["snapshot"] = snapshot(x["path"])
-            if not args.skip:
-                if q not in byid:
-                    if api.stats["calls"] + 2 > args.max_calls:
-                        raise RuntimeError("call budget")
-                    results = [api.review(j, x, ddl) for j in (1, 2)]
-                    votes = [v["correct"] for v in results]
-                    byid[q] = dict(
-                        **identity(x),
-                        verdicts=votes,
-                        keep=any(votes),
-                        disagree=votes[0] != votes[1],
-                    )
-                r = byid[q]
-                check(r, x)
-                if q not in recorded:
-                    append(out / "reviews.jsonl", r)
-                if not r["keep"]:
-                    append(
-                        out / "train_annotations.jsonl", dict(**rec, status="rejected")
-                    )
-                    continue
+        except (FileNotFoundError, apsw.CantOpenError):
+            append(out / "train_annotations.jsonl", dict(**rec, status="missing_db"))
+            continue
+        # Never turn review/API/storage errors into a rejected training sample.
+        if not args.skip:
+            if q not in byid:
+                if api.stats["calls"] + 2 > args.max_calls:
+                    raise RuntimeError("call budget")
+                results = [api.review(j, x, ddl) for j in (1, 2)]
+                votes = [v["correct"] for v in results]
+                byid[q] = dict(
+                    **identity(x),
+                    verdicts=votes,
+                    keep=any(votes),
+                    disagree=votes[0] != votes[1],
+                )
+            r = byid[q]
+            check(r, x)
+            if q not in recorded:
+                append(out / "reviews.jsonl", r)
+            if not r["keep"]:
+                append(out / "train_annotations.jsonl", dict(**rec, status="rejected"))
+                continue
+        try:
             rec["mask"] = mask(x["gold"])
-            status, rows = execute(x["path"], x["gold"], ddl, seconds=30)
-            rec["status"] = status if status != "ok" or rows else "gold_empty"
-        except (ValueError, SqlglotError, apsw.Error, OSError) as err:
-            if isinstance(err, ValueError) and str(err) == "review mismatch":
-                raise
-            rec["status"] = type(err).__name__
+        except (ValueError, SqlglotError, RecursionError):
+            append(out / "train_annotations.jsonl", dict(**rec, status="parse"))
+            continue
+        status, rows = execute(x["path"], x["gold"], ddl, seconds=30)
+        rec["status"] = status if status != "ok" or rows else "gold_empty"
         if rec["status"] == "ok":
             content = encode(rows)
             path = out / f"{i}.jsonl"
@@ -125,9 +131,11 @@ def prepare(args, data):
                 if list(lines(path)) != content:
                     raise ValueError("orphan mismatch")
             else:
-                with path.open("x") as f:
+                partial = path.with_suffix(".partial")
+                with partial.open("w") as f:
                     for row in content:
                         print(json.dumps(row), file=f)
+                partial.replace(path)
             rec.update(
                 accepted=True, n=len(rows), cols=len(rows[0]), result=digest(content)
             )

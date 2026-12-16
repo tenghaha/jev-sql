@@ -26,6 +26,7 @@ def parse(sql):
         len(trees) != 1
         or not isinstance(trees[0], E.Query)
         or not trees[0].find(E.Select)
+        or any(not select.expressions for select in trees[0].find_all(E.Select))
     ):
         raise ValueError("Expected one query")
     return trees[0]
