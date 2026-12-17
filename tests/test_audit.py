@@ -4,14 +4,14 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import torch
 from requests.exceptions import ReadTimeout
 
 from rlvr.api import Client
-from rlvr.data import append, execute, sample_id, samples
-from rlvr.filtering import prepare
+from rlvr.data import append, execute, lines, sample_id, samples
+from rlvr.filtering import prepare, training
 from rlvr.rollout import draw
 from rlvr.training import logps, replay
 from rlvr.verifier import verify
@@ -81,9 +81,69 @@ class Audit(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "ReadTimeout") as raised:
                 client.review(1, dict(self.x, gold="select 1"), {})
             self.assertNotIn("private message", str(raised.exception))
-            self.assertEqual(post.call_count, 9)
-            self.assertEqual(sleep.call_count, 4)
+            self.assertEqual(post.call_count, 15)
+            self.assertEqual(sleep.call_count, 10)
         self.assertFalse(client.cache)
+
+    @patch("rlvr.api.time.sleep")
+    @patch("rlvr.api.requests.post")
+    def test_skip_bad_gold_and_failed_review_then_resume(self, post, sleep):
+        args = SimpleNamespace(output=self.root, skip=False, max_calls=6, reuse=None)
+        data = [
+            dict(self.x, qid=i, gold=sql, question=str(i))
+            for i, sql in enumerate(
+                [None, "select", "select missing from a", "select * from a",
+                 "select 1", "select 2"]
+            )
+        ]
+
+        def reply(content):
+            response = Mock(status_code=200)
+            response.json.return_value = {
+                "choices": [dict(finish_reason="stop", message=dict(content=content))]
+            }
+            return response
+
+        good = reply('{"correct":true,"reason":"ok"}')
+        bad = reply("private response")
+        post.side_effect = [good, bad, bad, bad, good, good]
+        env = dict(OPENAI_API_KEY="test", OPENAI_API_BASE="test", OPENAI_API_MODEL="test")
+        with patch.dict(os.environ, env):
+            prepare(args, data)
+            args.max_calls = 0
+            prepare(args, data)
+        self.assertEqual(sleep.call_args_list, [call(1), call(2)])
+        self.assertEqual(post.call_count, 6)
+        records = list(lines(self.root / "train_annotations.jsonl"))
+        self.assertEqual(
+            [r["status"] for r in records],
+            ["parse", "parse", "compile", "gold_empty", "review_failed", "ok"],
+        )
+        self.assertIn("reviewer=2", records[4]["error"])
+        self.assertNotIn("private", records[4]["error"])
+        self.assertEqual([r["qid"] for r in lines(self.root / "reviews.jsonl")], [5])
+        self.assertEqual([x["qid"] for x in training(data, self.root)], [5])
+
+    @patch("rlvr.api.time.sleep")
+    @patch("rlvr.api.requests.post")
+    def test_json_retry_cache_and_fatal_auth(self, post, sleep):
+        ok = Mock(status_code=200)
+        verdict = dict(content='{"correct":true,"reason":"ok"}')
+        ok.json.return_value = {"choices": [dict(finish_reason="stop", message=verdict)]}
+        post.side_effect = [Mock(status_code=200, json=Mock(return_value={})), ok,
+                            Mock(status_code=401)]
+        env = dict(OPENAI_API_KEY="test", OPENAI_API_BASE="test", OPENAI_API_MODEL="test")
+        x = dict(self.x, gold="select 1")
+        cache = self.root / "review-cache.jsonl"
+        with patch.dict(os.environ, env):
+            self.assertTrue(Client(cache).review(1, x, {})["correct"])
+            self.assertTrue(Client(cache, max_calls=0).review(1, x, {})["correct"])
+            with self.assertRaisesRegex(RuntimeError, "HTTP 401"):
+                prepare(SimpleNamespace(output=self.root, skip=False, max_calls=3, reuse=None), [x])
+        self.assertFalse((self.root / "train_annotations.jsonl").exists())
+        self.assertEqual(post.call_args_list[1].kwargs["json"]["response_format"],
+                         {"type": "json_object"})
+        sleep.assert_called_once_with(1)
 
     @patch("rlvr.api.time.sleep")
     @patch("rlvr.api.requests.post")

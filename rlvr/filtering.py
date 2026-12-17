@@ -4,7 +4,7 @@ import json
 import apsw
 from sqlglot.errors import SqlglotError
 
-from .api import Client
+from .api import Client, ReviewFailed
 from .data import append, digest, execute, lines, schema, snapshot
 from .verifier import QUESTIONS, mask
 
@@ -97,10 +97,28 @@ def prepare(args, data):
         except (FileNotFoundError, apsw.CantOpenError):
             append(out / "train_annotations.jsonl", dict(**rec, status="missing_db"))
             continue
-        # Never turn review/API/storage errors into a rejected training sample.
+        # Validate Gold locally before spending any reviewer calls.
+        try:
+            if not isinstance(x["gold"], str) or not x["gold"].strip():
+                raise ValueError("missing SQL")
+            rec["mask"] = mask(x["gold"])
+        except (ValueError, SqlglotError, RecursionError):
+            append(out / "train_annotations.jsonl", dict(**rec, status="parse"))
+            continue
+        status, rows = execute(x["path"], x["gold"], ddl, seconds=30)
+        if status != "ok" or not rows:
+            rec["status"] = status if status != "ok" else "gold_empty"
+            append(out / "train_annotations.jsonl", rec)
+            continue
         if not args.skip:
             if q not in byid:
-                results = [api.review(j, x, ddl) for j in (1, 2)]
+                try:
+                    results = [api.review(j, x, ddl) for j in (1, 2)]
+                except ReviewFailed as exc:
+                    rec.update(status="review_failed", error=str(exc))
+                    append(out / "train_annotations.jsonl", rec)
+                    print(q, rec["status"], rec["error"], api.stats, flush=True)
+                    continue
                 votes = [v["correct"] for v in results]
                 byid[q] = dict(
                     **identity(x),
@@ -115,28 +133,20 @@ def prepare(args, data):
             if not r["keep"]:
                 append(out / "train_annotations.jsonl", dict(**rec, status="rejected"))
                 continue
-        try:
-            rec["mask"] = mask(x["gold"])
-        except (ValueError, SqlglotError, RecursionError):
-            append(out / "train_annotations.jsonl", dict(**rec, status="parse"))
-            continue
-        status, rows = execute(x["path"], x["gold"], ddl, seconds=30)
-        rec["status"] = status if status != "ok" or rows else "gold_empty"
-        if rec["status"] == "ok":
-            content = encode(rows)
-            path = out / f"{i}.jsonl"
-            if path.exists():
-                if list(lines(path)) != content:
-                    raise ValueError("orphan mismatch")
-            else:
-                partial = path.with_suffix(".partial")
-                with partial.open("w") as f:
-                    for row in content:
-                        print(json.dumps(row), file=f)
-                partial.replace(path)
-            rec.update(
-                accepted=True, n=len(rows), cols=len(rows[0]), result=digest(content)
-            )
+        content = encode(rows)
+        path = out / f"{i}.jsonl"
+        if path.exists():
+            if list(lines(path)) != content:
+                raise ValueError("orphan mismatch")
+        else:
+            partial = path.with_suffix(".partial")
+            with partial.open("w") as f:
+                for row in content:
+                    print(json.dumps(row), file=f)
+            partial.replace(path)
+        rec.update(
+            status="ok", accepted=True, n=len(rows), cols=len(rows[0]), result=digest(content)
+        )
         append(out / "train_annotations.jsonl", rec)
         print(q, rec["status"], api.stats, flush=True)
     records = list(lines(out / "train_annotations.jsonl"))

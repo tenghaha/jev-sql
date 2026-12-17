@@ -71,7 +71,7 @@ def samples(root, split, limit, *, include_gold=True):
             path=base / sub / name / (name + ".sqlite"),
         )
         if include_gold:
-            item["gold"] = r["SQL"]
+            item["gold"] = r.get("SQL") if split == "train" else r["SQL"]
         yield item
 
 

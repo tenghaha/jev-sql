@@ -13,6 +13,10 @@ class _InvalidResponse(ValueError):
     """Only fixed, non-sensitive diagnostic messages may be used here."""
 
 
+class ReviewFailed(RuntimeError):
+    """A single reviewer exhausted its attempts for this sample."""
+
+
 class Client:
     def __init__(self, path, *, max_calls=None):
         self.path = path
@@ -21,10 +25,13 @@ class Client:
         self.stats = Counter()
 
     def call(self, key, url, payload, parse, review=None):
-        tag = digest([url, payload])
-        if tag in self.cache:
-            self.stats["hits"] += 1
-            return self.cache[tag]
+        original = payload
+        structured = dict(payload, response_format={"type": "json_object"})
+        for request in (original, structured) if review else (original,):
+            tag = digest([url, request])
+            if tag in self.cache:
+                self.stats["hits"] += 1
+                return self.cache[tag]
         for attempt in range(3):
             if self.max_calls is not None and self.stats["calls"] >= self.max_calls:
                 raise RuntimeError(f"{review or 'JEV'}: call budget exhausted")
@@ -40,7 +47,11 @@ class Client:
                     allow_redirects=False,
                 )
                 if r.status_code != 200:
-                    transient = r.status_code == 429 or 500 <= r.status_code < 600
+                    transient = r.status_code in (408, 429) or 500 <= r.status_code < 600
+                    if payload is structured and r.status_code in (400, 422):
+                        # Some compatible endpoints do not support JSON mode.
+                        payload = original
+                        transient = True
                     raise _InvalidResponse(f"HTTP {r.status_code}")
                 stage = "response JSON"
                 data = r.json()
@@ -56,14 +67,19 @@ class Client:
                 AttributeError,
             ) as exc:
                 transient |= isinstance(exc, (requests.Timeout, requests.ConnectionError))
+                if review and stage != "request":
+                    transient = True
+                    payload = structured
                 if attempt == 2 or (review and not transient):
                     detail = (
                         str(exc) if isinstance(exc, _InvalidResponse)
                         else f"{stage} ({type(exc).__name__})"
                     )
-                    raise RuntimeError(f"{review or 'JEV'} failed: {detail}") from None
+                    error = ReviewFailed if review and transient else RuntimeError
+                    raise error(f"{review or 'JEV'} failed: {detail}") from None
                 time.sleep(2**attempt)
             else:
+                tag = digest([url, payload])
                 append(self.path, [tag, result])
                 self.cache[tag] = result
                 return result
