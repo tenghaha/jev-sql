@@ -67,7 +67,7 @@ def prepare(args, data):
     else:
         with source.open("x") as f:
             json.dump(meta, f)
-    api = Client(out / "review-cache.jsonl")
+    api = Client(out / "review-cache.jsonl", max_calls=args.max_calls)
     old = list(lines(out / "train_annotations.jsonl"))
     reviews = list(lines(args.reuse or out / "reviews.jsonl"))
     recorded = {v["qid"] for v in lines(out / "reviews.jsonl")}
@@ -100,8 +100,6 @@ def prepare(args, data):
         # Never turn review/API/storage errors into a rejected training sample.
         if not args.skip:
             if q not in byid:
-                if api.stats["calls"] + 2 > args.max_calls:
-                    raise RuntimeError("call budget")
                 results = [api.review(j, x, ddl) for j in (1, 2)]
                 votes = [v["correct"] for v in results]
                 byid[q] = dict(

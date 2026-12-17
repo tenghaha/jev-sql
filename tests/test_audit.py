@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from requests.exceptions import ReadTimeout
 
 from rlvr.api import Client
 from rlvr.data import append, execute, sample_id, samples
@@ -51,7 +52,8 @@ class Audit(unittest.TestCase):
         self.assertFalse((self.root / "manifest.json").exists())
         self.assertFalse((self.root / "train_annotations.jsonl").exists())
 
-    def test_bad_reviews(self):
+    @patch("rlvr.api.time.sleep")
+    def test_bad_reviews(self, sleep):
         env = dict(
             OPENAI_API_KEY="test",
             OPENAI_API_BASE="https://example.invalid",
@@ -60,19 +62,55 @@ class Audit(unittest.TestCase):
         client = Client(self.root / "cache")
         with patch.dict(os.environ, env), patch("rlvr.api.requests.post") as post:
             post.return_value.status_code = 200
-            for reason, content in [
-                ("length", '{"correct":true,"reason":"x"}'),
-                ("stop", "bad"),
-                ("stop", '{"correct":1,"reason":"x"}'),
+            for reason, content, detail in [
+                ("length", '{"correct":true,"reason":"x"}', "finish_reason=length"),
+                ("stop", "bad", "invalid verdict JSON"),
+                ("stop", '{"correct":1,"reason":"x"}', "expected boolean correct"),
             ]:
                 post.return_value.json.return_value = {
                     "choices": [
                         dict(finish_reason=reason, message=dict(content=content))
                     ]
                 }
-                with self.assertRaises(RuntimeError):
+                with self.assertRaisesRegex(RuntimeError, "reviewer=1 qid=0.*" + detail):
                     client.review(1, dict(self.x, gold="select 1"), {})
+            post.return_value.status_code = 429
+            with self.assertRaisesRegex(RuntimeError, "reviewer=2 qid=0.*HTTP 429"):
+                client.review(2, dict(self.x, gold="select 1"), {})
+            post.side_effect = ReadTimeout("private message")
+            with self.assertRaisesRegex(RuntimeError, "ReadTimeout") as raised:
+                client.review(1, dict(self.x, gold="select 1"), {})
+            self.assertNotIn("private message", str(raised.exception))
+            self.assertEqual(post.call_count, 9)
+            self.assertEqual(sleep.call_count, 4)
         self.assertFalse(client.cache)
+
+    @patch("rlvr.api.time.sleep")
+    @patch("rlvr.api.requests.post")
+    def test_review_budget(self, post, sleep):
+        client = Client(self.root / "cache", max_calls=2)
+        ok = Mock(status_code=200)
+        verdict = dict(content='{"correct":false,"reason":"x"}')
+        ok.json.return_value = {
+            "choices": [dict(finish_reason="stop", message=verdict)]
+        }
+        post.side_effect = [Mock(status_code=503), ok]
+        x = dict(self.x, gold="select 1")
+        env = dict(
+            OPENAI_API_KEY="test",
+            OPENAI_API_BASE="test",
+            OPENAI_API_MODEL="test",
+            FILTER_MAX_TOKENS="2048",
+        )
+        with patch.dict(os.environ, env):
+            self.assertFalse(client.review(1, x, {})["correct"])
+            os.environ["FILTER_MAX_TOKENS"] = "8192"
+            self.assertFalse(client.review(1, x, {})["correct"])
+            with self.assertRaisesRegex(RuntimeError, "call budget"):
+                client.review(2, x, {})
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(client.stats["hits"], 1)
+        sleep.assert_called_once_with(1)
 
     def test_partial_select(self):
         for sql in ["select", "select from a", "select 1 union select"]:

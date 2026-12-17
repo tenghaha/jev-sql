@@ -43,6 +43,8 @@ python -m rlvr.evaluate "$R/mini" --limit 1
 
 ## 全量运行参考（需另行授权）
 
+见 [分阶段命令、环境配置和断点排查](docs/full-run.md) 及 [.env.example](.env.example)。Dev 上传完成前，验证仅使用 Train 和 MiniDev。下方的 Dev 命令留待数据完整后使用。
+
 以下命令仅作运行说明。先准备 Qwen3-4B，确保四张卡可用，核对上下文长度和存储空间。正式参数尚未实测。以单轮训练、保留前 200 条 Train 作独立阈值校准为例。校准输出的 tau 要传给训练与推理。校准仅检查表覆盖，2% 是经验目标。
 
 ```bash
